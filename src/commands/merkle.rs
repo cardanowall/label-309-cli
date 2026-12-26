@@ -10,18 +10,24 @@
 //!   leaf per line, from `--in` or stdin) OR from files to hash (`--file`,
 //!   repeatable). Any leaf's inclusion proof verifies against the printed root.
 
-use std::io::Read;
+use std::path::Path;
 
-use cardanowall::hash::sha256;
 use cardanowall::merkle::{
     encode_leaves_list, merkle_root, verify_inclusion, MerkleLeavesListError, MERKLE_ALG_ID,
 };
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 
-use crate::util::{bytes_to_hex, hex_to_bytes, CliError};
+use crate::output::{stdout_json, Foreign};
+use crate::util::files::{read_text_bounded, sha256_file, ANY_LENGTH, LARGE_INPUT_BYTES};
+use crate::util::{bytes_to_hex, hex_to_bytes, stdin, CliError};
+use crate::{errln, outln};
 
 const DIGEST_BYTES: usize = 32;
+
+/// What `merkle verify` answers about a leaf that is not in the tree.
+const NOT_INCLUDED: &str =
+    "MERKLE_INCLUSION_FAILED: inclusion check did not match the supplied root";
 
 /// Arguments for `cardanowall merkle`.
 #[derive(Debug, Args)]
@@ -47,6 +53,22 @@ impl MerkleArgs {
         match &self.verb {
             MerkleVerb::Verify(a) => a.json,
             MerkleVerb::Build(a) => a.json,
+        }
+    }
+
+    /// The verb's full name and the options that read stdin on this command
+    /// line: `merkle build` reads its leaves there when no file is named.
+    #[must_use]
+    pub fn stdin_readers(&self) -> (&'static str, Vec<String>) {
+        match &self.verb {
+            MerkleVerb::Verify(_) => ("merkle verify", Vec::new()),
+            MerkleVerb::Build(a) => (
+                "merkle build",
+                (a.r#in.is_none() && a.files.is_empty())
+                    .then(|| "the leaves (neither --in nor --file is given)".to_string())
+                    .into_iter()
+                    .collect(),
+            ),
         }
     }
 }
@@ -139,14 +161,17 @@ fn ensure_uint(n: Option<i64>, label: &str) -> Result<usize, CliError> {
 fn run_verify(args: MerkleVerifyArgs) -> Result<(), CliError> {
     let root_bytes = ensure_hex32(&args.root, "--root")?;
 
-    // An unreadable proof file is an IO failure (network class, exit 2), the same
-    // class used for every other unreadable file in the CLI — not an integrity
-    // verdict on a record.
-    let file_text = std::fs::read_to_string(&args.proof).map_err(|e| {
-        CliError::network(format!(
-            "merkle verify: cannot read --proof file {}: {e}",
-            args.proof
-        ))
+    // A proof file that cannot be read is a failure of the file system
+    // (exit 2), as for every other file: no verdict on a proof. One that is
+    // no text, or longer than a proof can be, is wrong input (exit 4).
+    let file_text = read_text_bounded(Path::new(&args.proof), LARGE_INPUT_BYTES).map_err(|e| {
+        CliError::unreadable(
+            format_args!(
+                "merkle verify: cannot read --proof file {}",
+                Foreign::from(&args.proof)
+            ),
+            &e,
+        )
     })?;
     // A proof file that is present but not valid JSON is malformed input (exit 4),
     // the same class as bad hex — the content never reached the inclusion check.
@@ -154,8 +179,9 @@ fn run_verify(args: MerkleVerifyArgs) -> Result<(), CliError> {
     // legitimately treat as transient); unparseable bytes are not transient.
     let file: ProofFile = serde_json::from_str(&file_text).map_err(|e| {
         CliError::input(format!(
-            "merkle verify: proof file {} is not valid JSON: {e}",
-            args.proof
+            "merkle verify: proof file {} is not valid JSON: {}",
+            Foreign::from(&args.proof),
+            Foreign::display(&e)
         ))
     })?;
 
@@ -165,8 +191,9 @@ fn run_verify(args: MerkleVerifyArgs) -> Result<(), CliError> {
     if let Some(alg) = &file.tree_alg {
         if alg != MERKLE_ALG_ID {
             return Err(CliError::input(format!(
-                "merkle verify: proof file {} carries tree_alg=\"{alg}\"; only \"{MERKLE_ALG_ID}\" is supported",
-                args.proof
+                "merkle verify: proof file {} carries tree_alg=\"{}\"; only \"{MERKLE_ALG_ID}\" is supported",
+                Foreign::from(&args.proof),
+                Foreign::from(alg)
             )));
         }
     }
@@ -194,7 +221,7 @@ fn run_verify(args: MerkleVerifyArgs) -> Result<(), CliError> {
     let proof_arr = file.proof.ok_or_else(|| {
         CliError::input(format!(
             "merkle verify: proof file {} must contain a \"proof\" array",
-            args.proof
+            Foreign::from(&args.proof)
         ))
     })?;
     let mut proof_bytes: Vec<[u8; 32]> = Vec::with_capacity(proof_arr.len());
@@ -226,28 +253,21 @@ fn run_verify(args: MerkleVerifyArgs) -> Result<(), CliError> {
     };
 
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string(&outcome).expect("VerifyOutcome serialises")
-        );
+        stdout_json(&outcome, false)?;
     } else if outcome.ok {
-        println!(
+        outln!(
             "ok: leaf at index {} verified against root {}",
-            outcome.leaf_index, outcome.root_hex
-        );
+            outcome.leaf_index,
+            outcome.root_hex
+        )?;
     } else {
-        eprintln!(
-            "failed: MERKLE_INCLUSION_FAILED: inclusion check did not match the supplied root"
-        );
+        errln!("failed: {NOT_INCLUDED}");
     }
 
     if ok {
         Ok(())
     } else {
-        Err(CliError {
-            code: 1,
-            message: String::new(),
-        })
+        Err(CliError::told(1, format!("merkle verify: {NOT_INCLUDED}")))
     }
 }
 
@@ -280,15 +300,8 @@ struct BuildOutcome {
     leaves: Vec<String>,
 }
 
-fn read_stdin_string() -> Result<String, CliError> {
-    let mut buf = String::new();
-    std::io::stdin()
-        .read_to_string(&mut buf)
-        .map_err(|e| CliError::network(format!("merkle build: cannot read stdin: {e}")))?;
-    Ok(buf)
-}
-
 fn leaves_from_digest_lines(text: &str, src: &str) -> Result<Vec<[u8; 32]>, CliError> {
+    let src = Foreign::from(src);
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let t = line.trim();
@@ -297,8 +310,9 @@ fn leaves_from_digest_lines(text: &str, src: &str) -> Result<Vec<[u8; 32]>, CliE
         }
         if t.len() != 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(CliError::input(format!(
-                "merkle build: {src}: line {} is not a 64-hex sha2-256 leaf: \"{t}\"",
-                i + 1
+                "merkle build: {src}: line {} is not a 64-hex sha2-256 leaf: \"{}\"",
+                i + 1,
+                Foreign::from(t)
             )));
         }
         let bytes = hex_to_bytes(&t.to_lowercase())
@@ -318,9 +332,13 @@ fn leaves_from_digest_lines(text: &str, src: &str) -> Result<Vec<[u8; 32]>, CliE
 fn leaves_from_files(paths: &[String]) -> Result<Vec<[u8; 32]>, CliError> {
     let mut out = Vec::with_capacity(paths.len());
     for p in paths {
-        let content = std::fs::read(p)
-            .map_err(|e| CliError::network(format!("merkle build: cannot read {p}: {e}")))?;
-        out.push(sha256(&content));
+        let (digest, _) = sha256_file(Path::new(p)).map_err(|e| {
+            CliError::unreadable(
+                format_args!("merkle build: cannot read {}", Foreign::from(p)),
+                &e,
+            )
+        })?;
+        out.push(digest);
     }
     Ok(out)
 }
@@ -337,19 +355,26 @@ fn run_build(args: MerkleBuildArgs) -> Result<(), CliError> {
     let leaves: Vec<[u8; 32]> = if file_mode {
         leaves_from_files(&args.files)?
     } else {
+        // A list of digests is as long as the tree is large.
         let text = match &args.r#in {
-            Some(path) => std::fs::read_to_string(path).map_err(|e| {
-                CliError::network(format!("merkle build: cannot read --in {path}: {e}"))
+            Some(path) => read_text_bounded(Path::new(path), ANY_LENGTH).map_err(|e| {
+                CliError::unreadable(
+                    format_args!("merkle build: cannot read --in {}", Foreign::from(path)),
+                    &e,
+                )
             })?,
-            None => read_stdin_string()?,
+            None => stdin::read_text(ANY_LENGTH)?,
         };
         let src = args.r#in.as_deref().unwrap_or("<stdin>");
         leaves_from_digest_lines(&text, src)?
     };
 
     let root = merkle_root(&leaves).map_err(|e| CliError::input(format!("merkle build: {e}")))?;
-    let cbor = encode_leaves_list(&leaves, &root, args.leaf_alg.as_deref())
-        .map_err(|e: MerkleLeavesListError| CliError::input(format!("merkle build: {e}")))?;
+    let cbor = encode_leaves_list(&leaves, &root, args.leaf_alg.as_deref()).map_err(
+        |e: MerkleLeavesListError| {
+            CliError::input(format!("merkle build: {}", Foreign::display(&e)))
+        },
+    )?;
 
     let outcome = BuildOutcome {
         root: bytes_to_hex(&root),
@@ -359,14 +384,11 @@ fn run_build(args: MerkleBuildArgs) -> Result<(), CliError> {
     };
 
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string(&outcome).expect("BuildOutcome serialises")
-        );
+        stdout_json(&outcome, false)?;
     } else {
-        println!("root:        {}", outcome.root);
-        println!("leaf_count:  {}", outcome.leaf_count);
-        println!("leaves_list: {}", outcome.leaves_list_cbor_hex);
+        outln!("root:        {}", outcome.root)?;
+        outln!("leaf_count:  {}", outcome.leaf_count)?;
+        outln!("leaves_list: {}", outcome.leaves_list_cbor_hex)?;
     }
     Ok(())
 }
@@ -374,6 +396,7 @@ fn run_build(args: MerkleBuildArgs) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cardanowall::hash::sha256;
     use cardanowall::merkle::merkle_inclusion_proof;
 
     #[test]

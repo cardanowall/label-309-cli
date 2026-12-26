@@ -11,9 +11,9 @@
 //! an explicit `--seed` is a foot-gun that signs with the wrong key. With a
 //! single source the resolution order is:
 //!
-//! 1. `--<name>-file <path>`  — read the file, trim trailing whitespace.
-//! 2. `--<name>-stdin` (or the literal value `-`) — read all of stdin, trim the
-//!    trailing newline. Only one stdin reader may run per process.
+//! 1. `--<name>-file <path>`: read the file.
+//! 2. `--<name>-stdin` (or the literal value `-`): read all of stdin. Only
+//!    one stdin reader may run per process.
 //! 3. the raw `--<name> <value>` argv flag — the documented-INSECURE path
 //!    (shell history / `ps` / CI logs); using it emits a one-line stderr warning.
 //! 4. the env var (`CARDANOWALL_SEED` / `CARDANOWALL_RECIPIENT_KEY`).
@@ -23,7 +23,9 @@
 //!
 //! On every path an identity seed accepts both representations — 64-digit raw
 //! hex or the checksummed `L309-SEED-1…` form; a recipient secret key is not a
-//! seed and stays hex-only.
+//! seed and stays hex-only. A seed or a key loses the whitespace around it,
+//! and a file or stdin holds at most 1 MiB; a passphrase is passed on as it
+//! was given (see `as_used`).
 //!
 //! A high-secret is NEVER a required argv flag — automation supplies it through
 //! a file, stdin, or the environment; humans get the hidden prompt. The resolved
@@ -35,12 +37,15 @@
 //! (data gateways only) > error`. The profile lookup is resolved by the caller
 //! (it already holds the parsed config); this module only sequences the chain.
 
-use std::io::{IsTerminal, Read};
-
 use cardanowall::seed_encoding::parse_identity_seed;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::util::{hex_to_bytes, CliError};
+use std::path::Path;
+
+use crate::errln;
+use crate::output::Foreign;
+use crate::util::files::{read_text_bounded, SMALL_INPUT_BYTES};
+use crate::util::{hex_to_bytes, stdin, CliError};
 
 /// The exact byte length of the X25519 recipient secret key.
 const X25519_SECRET_KEY_LENGTH: usize = 32;
@@ -125,6 +130,19 @@ impl SecretArgs {
     pub fn any_present(&self) -> bool {
         self.file.is_some() || self.stdin || self.value.as_deref().is_some_and(|v| !v.is_empty())
     }
+
+    /// The option through which this secret reads stdin on this command
+    /// line, if it does: `--<name>-stdin`, or `--<name> -`.
+    #[must_use]
+    pub fn stdin_reader(&self, kind: SecretKind) -> Option<String> {
+        if self.stdin {
+            Some(format!("--{}-stdin", kind.flag()))
+        } else if self.value.as_deref() == Some("-") {
+            Some(format!("--{} -", kind.flag()))
+        } else {
+            None
+        }
+    }
 }
 
 /// A terminal probe + reader surface, injected so tests never touch a real TTY.
@@ -157,20 +175,20 @@ impl SecretEnv for SystemSecretEnv {
     }
 
     fn read_stdin(&self) -> Result<String, CliError> {
-        let mut buf = String::new();
-        std::io::stdin()
-            .read_to_string(&mut buf)
-            .map_err(|e| CliError::network(format!("cannot read stdin: {e}")))?;
-        Ok(buf)
+        stdin::read_text(SMALL_INPUT_BYTES)
     }
 
     fn read_file(&self, path: &str) -> Result<String, CliError> {
-        std::fs::read_to_string(path)
-            .map_err(|e| CliError::input(format!("cannot read secret file {path}: {e}")))
+        read_text_bounded(Path::new(path), SMALL_INPUT_BYTES).map_err(|e| {
+            CliError::unreadable(
+                format_args!("cannot read secret file {}", Foreign::from(path)),
+                &e,
+            )
+        })
     }
 
     fn stdin_is_terminal(&self) -> bool {
-        std::io::stdin().is_terminal()
+        stdin::is_terminal()
     }
 
     fn prompt_hidden(&self, prompt: &str) -> Result<String, CliError> {
@@ -181,27 +199,48 @@ impl SecretEnv for SystemSecretEnv {
     }
 
     fn warn(&self, message: &str) {
-        eprintln!("{message}");
+        errln!("{message}");
     }
 }
 
-/// Trim a secret read from a file or stdin: drop a single trailing newline (and
-/// any other surrounding whitespace) so a `printf '%s\n' hex > seed` round-trips.
-fn trim_secret(raw: &str) -> String {
-    raw.trim().to_string()
+/// A secret as the commands use it.
+///
+/// A seed or a key loses the whitespace around it, so a
+/// `printf '%s\n' hex > seed` round-trips. That is done in place: no second
+/// copy of the secret is left behind.
+///
+/// A passphrase is passed on as it was given. The normalization of the
+/// standard trims it, and holds its limit against the text before that, so
+/// trimming here would accept a passphrase that every other implementation
+/// refuses as too long.
+fn as_used(kind: SecretKind, mut raw: String) -> String {
+    if kind != SecretKind::Passphrase {
+        raw.truncate(raw.trim_end().len());
+        let leading = raw.len() - raw.trim_start().len();
+        raw.drain(..leading);
+    }
+    raw
 }
 
-/// The stderr warning text for a secret passed as a raw argv flag. The value
-/// itself is never included — only the advice to use a safer source — because
-/// argv is captured by shell history, `ps`, and CI job logs. Built as a pure
-/// function so the no-secret-leak invariant is directly unit-testable.
-pub(crate) fn argv_secret_warning(kind: SecretKind) -> String {
+/// The stderr warning for a credential passed as a command-line value. The
+/// value itself is never included: the command line is captured by shell
+/// history, `ps`, and CI job logs. `alternatives` names the safer sources.
+pub(crate) fn argv_warning(flag: &str, alternatives: &str) -> String {
     format!(
-        "cardanowall: warning: passing --{flag} on the command line is insecure \
-         (visible in shell history, `ps`, and CI logs); prefer --{flag}-file, \
-         --{flag}-stdin, or the {env} environment variable",
-        flag = kind.flag(),
-        env = kind.env_var(),
+        "cardanowall: warning: passing {flag} on the command line is insecure \
+         (visible in shell history, `ps`, and CI logs); prefer {alternatives}"
+    )
+}
+
+/// The command-line warning for a seed, a recipient key or a passphrase.
+pub(crate) fn argv_secret_warning(kind: SecretKind) -> String {
+    argv_warning(
+        &format!("--{}", kind.flag()),
+        &format!(
+            "--{flag}-file, --{flag}-stdin, or the {env} environment variable",
+            flag = kind.flag(),
+            env = kind.env_var(),
+        ),
     )
 }
 
@@ -357,33 +396,32 @@ fn resolve_secret_string(
 
     // 1. file.
     if let Some(path) = args.file.as_deref().filter(|p| !p.is_empty()) {
-        return Ok(Some(trim_secret(&env.read_file(path)?)));
+        return Ok(Some(as_used(kind, env.read_file(path)?)));
     }
     // 2. stdin (explicit flag or the literal value `-`).
     if args.stdin || stdin_sentinel {
-        return Ok(Some(trim_secret(&env.read_stdin()?)));
+        return Ok(Some(as_used(kind, env.read_stdin()?)));
     }
     // 3. raw argv value (the documented-insecure path): warn before using it,
     //    because it lands in shell history, `ps`, and CI logs.
     if let Some(value) = args.value.as_deref().filter(|v| !v.is_empty()) {
         warn_secret_on_argv(kind, env);
-        return Ok(Some(value.trim().to_string()));
+        return Ok(Some(as_used(kind, value.to_string())));
     }
     // 4. env var.
     if let Some(value) = env.var(kind.env_var()) {
-        return Ok(Some(value.trim().to_string()));
+        return Ok(Some(as_used(kind, value)));
     }
     // 5. interactive hidden prompt — only when required AND stdin is a TTY.
     if required && env.stdin_is_terminal() {
-        let entered = env.prompt_hidden(kind.prompt())?;
-        let trimmed = trim_secret(&entered);
-        if trimmed.is_empty() {
+        let entered = as_used(kind, env.prompt_hidden(kind.prompt())?);
+        if entered.trim().is_empty() {
             return Err(CliError::input(format!(
                 "{cmd}: no {} provided",
                 kind.flag()
             )));
         }
-        return Ok(Some(trimmed));
+        return Ok(Some(entered));
     }
     // 6. nothing.
     if required {
@@ -448,96 +486,6 @@ fn decode_and_check(
             unreachable!("a passphrase is resolved via resolve_secret_passphrase, not decoded")
         }
     }
-}
-
-// ===========================================================================
-// Non-secret gateway config resolution (base-url, api-key)
-// ===========================================================================
-
-/// Resolve one non-secret config value through `flag > env > profile > error`.
-///
-/// `default` (data gateways only) is appended by the caller for slots that have a
-/// built-in fallback; the API key and base URL have none, so `None` flows through.
-#[must_use]
-pub fn resolve_config_value(
-    flag: Option<&str>,
-    env: Option<&str>,
-    profile: Option<&str>,
-) -> Option<String> {
-    for candidate in [flag, env, profile] {
-        if let Some(value) = candidate.map(str::trim).filter(|v| !v.is_empty()) {
-            return Some(value.to_string());
-        }
-    }
-    None
-}
-
-/// The resolved service-gateway endpoint: the base URL plus the opaque bearer.
-///
-/// `api_key` is a bearer token, so `Debug` is hand-written to redact it: no
-/// `{:?}`, log, or panic-backtrace path can ever surface the key.
-#[derive(Clone, Default)]
-pub struct ServiceGateway {
-    /// The required base URL — the full base including the API version segment
-    /// (e.g. `https://gateway.example.com/api/v1`). The SDK appends only the
-    /// resource path to it.
-    pub base_url: String,
-    /// The opaque bearer API key, when supplied anywhere.
-    pub api_key: Option<String>,
-}
-
-impl std::fmt::Debug for ServiceGateway {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ServiceGateway")
-            .field("base_url", &self.base_url)
-            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
-            .finish()
-    }
-}
-
-/// Resolve the service-gateway base URL + API key for a network command, applying
-/// `explicit flag > env > active gateway profile` to each, and reading both env
-/// vars through the injected [`SecretEnv`].
-///
-/// The base URL is the full base including the API version segment (e.g.
-/// `https://gateway.example.com/api/v1`); the SDK appends only the resource path.
-/// The base URL is required; the API key is optional (a key-less public gateway).
-/// `profile` is the active [`GatewayProfile`](crate::config::GatewayProfile)
-/// selected by the caller (the `--gateway-profile` flag or the config default).
-///
-/// # Errors
-///
-/// Returns [`CliError`] (exit `4`) when no base URL resolves from any source.
-pub fn resolve_service_gateway(
-    base_url_flag: Option<&str>,
-    api_key_flag: Option<&str>,
-    profile: Option<&crate::config::GatewayProfile>,
-    cmd: &str,
-    env: &dyn SecretEnv,
-) -> Result<ServiceGateway, CliError> {
-    let profile_base = profile.map(|p| p.base_url.as_str());
-    let profile_key = profile.and_then(|p| p.api_key.as_deref());
-
-    let base_url = resolve_config_value(
-        base_url_flag,
-        env.var("CARDANOWALL_BASE_URL").as_deref(),
-        profile_base,
-    )
-    .ok_or_else(|| {
-        CliError::input(format!(
-            "{cmd}: a gateway base URL is required — pass --base-url, set CARDANOWALL_BASE_URL, \
-             or configure a gateway profile (cardanowall gateway add …). Use the full base \
-             including the version segment, e.g. https://gateway.example.com/api/v1"
-        ))
-    })?;
-
-    let api_key = resolve_config_value(
-        api_key_flag,
-        env.var("CARDANOWALL_API_KEY").as_deref(),
-        profile_key,
-    );
-
-    Ok(ServiceGateway { base_url, api_key })
 }
 
 /// Test doubles for the secret environment, shared by this module's tests and the
@@ -1093,7 +1041,9 @@ mod tests {
 
     #[test]
     fn passphrase_resolves_as_a_string_from_every_source() {
-        // File source (trailing newline trimmed).
+        // File source: passed on as it was given. The normalization of the
+        // standard takes the line break off, and holds its limit against the
+        // text before that.
         let file_env = FakeEnv {
             files: HashMap::from([("/p".to_string(), "correct horse\n".to_string())]),
             ..FakeEnv::default()
@@ -1105,7 +1055,7 @@ mod tests {
         let pw = resolve_secret_passphrase(&args, true, "seal", &file_env)
             .unwrap()
             .unwrap();
-        assert_eq!(&*pw, "correct horse");
+        assert_eq!(&*pw, "correct horse\n");
 
         // Env source.
         let env_env = FakeEnv {
@@ -1164,27 +1114,5 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, 4);
-    }
-
-    #[test]
-    fn config_value_precedence() {
-        assert_eq!(
-            resolve_config_value(Some("flag"), Some("env"), Some("prof")),
-            Some("flag".to_string())
-        );
-        assert_eq!(
-            resolve_config_value(None, Some("env"), Some("prof")),
-            Some("env".to_string())
-        );
-        assert_eq!(
-            resolve_config_value(None, None, Some("prof")),
-            Some("prof".to_string())
-        );
-        assert_eq!(resolve_config_value(None, None, None), None);
-        // Empty strings are skipped.
-        assert_eq!(
-            resolve_config_value(Some("  "), None, Some("prof")),
-            Some("prof".to_string())
-        );
     }
 }

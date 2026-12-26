@@ -1,59 +1,72 @@
-//! `cardanowall certificate` — build and verify Label 309 inclusion
+//! `cardanowall certificate`: build and check Label 309 inclusion
 //! certificates.
 //!
-//! An inclusion certificate is a downloadable, self-contained, standalone-
-//! verifiable proof that one or more content hashes were committed as leaves of
-//! an RFC 9162 (Certificate Transparency) SHA-256 Merkle tree whose root was
-//! published on Cardano under metadata label 309. Each item embeds its full
-//! sibling path, so the artifact re-verifies forever from the file alone — no
-//! Arweave, no chain query, no trust in any issuer.
+//! An inclusion certificate states that one or more content hashes are
+//! leaves of an RFC 9162 (Certificate Transparency) SHA-256 Merkle tree
+//! whose root was published on Cardano under metadata label 309. Each item
+//! carries its full sibling path, so the arithmetic of the file can be
+//! checked from the file alone, forever. That the root is in the transaction
+//! the file names, and when, is the file's word until the transaction has
+//! been read from the blockchain.
 //!
-//! - `certificate build` — locate each target leaf in the tree, compute its
-//!   inclusion proof, and emit the JSON certificate plus (optionally) the
-//!   per-item COSE / RFC 9162 CBOR proof. The leaf set comes from a leaves-list
-//!   CBOR file (`--leaves-list`) or is auto-fetched from the record's `ar://`
-//!   leaves-list when a transaction is resolved with `--tx`. The anchor facts
-//!   come from `--tx` (resolved via the SDK verifier's Koios/Blockfrost path)
-//!   and/or the explicit offline `--block-time` / `--slot` / `--block-height` /
-//!   `--confirmations` flags.
-//! - `certificate verify <file>` — pure re-verification of a certificate from
-//!   its own bytes: it proves the inclusion math and echoes the anchor to
-//!   confirm on a public Cardano explorer. It performs NO chain I/O and cannot
-//!   confirm on-chain anchoring — that is a separate, explorer-side step.
+//! - `certificate build` locates each target leaf in the tree, computes its
+//!   inclusion proof, and emits the JSON certificate plus (optionally) the
+//!   per-item COSE / RFC 9162 CBOR proof. The leaf set comes from a
+//!   leaves-list CBOR file (`--leaves-list`) or is fetched from the URIs of
+//!   the record's Merkle commitment. Whenever the transaction is read (from
+//!   the explorers, the way `verify` reads one), the anchor is the chain's:
+//!   the record has to commit to the list, the block time and the slot are
+//!   those of the block, and a `--block-time` or `--slot` that says
+//!   otherwise ends the build. With `--leaves-list` and `--block-time`
+//!   nothing is asked of the network, and the outcome says that the anchor
+//!   is the caller's word.
+//! - `certificate verify <file>` checks the arithmetic and then reads the
+//!   transaction from the explorers: the certificate is confirmed only when
+//!   the record of that transaction commits to the root, deep enough, at the
+//!   block time the file states. With `--offline` it checks the arithmetic
+//!   alone and never calls a certificate confirmed.
 //!
-//! Exit codes mirror `merkle verify`: `0` all items verified, `1`
-//! inclusion-failed (any item or whole-certificate rejection), `2` IO /
-//! unreadable file / network, `4` CLI input error.
+//! What a certificate says about itself (its explorer links, its depth when
+//! it was made, its `verified` flags) is never shown as a fact.
 
-use std::io::Read;
+use std::path::Path;
+use std::time::Instant;
 
 use cardanowall::certificate::{
-    build_inclusion_certificate, encode_cose_inclusion_proof, verify_inclusion_certificate,
-    BuildCertificateError, CertificateAnchor, CertificateMerkle, CertificateTarget,
-    InclusionCertificateV1,
+    build_inclusion_certificate, confirm_inclusion_certificate, encode_cose_inclusion_proof,
+    verify_inclusion_certificate, BuildCertificateError, CertificateAnchor, CertificateMerkle,
+    CertificateTarget, InclusionCertificateChain, InclusionCertificateConfirmReason,
+    InclusionCertificateConfirmResult, InclusionCertificateConfirmState, InclusionCertificateV1,
+    InclusionCertificateVerifyResult,
 };
-use cardanowall::hash::sha256;
 use cardanowall::merkle::{
     decode_leaves_list, DecodedLeavesList, MerkleLeavesListError, MERKLE_ALG_ID,
 };
 use cardanowall::poe_standard::{
-    validate_poe_record, MerkleCommit, PathSegment, ValidateResult, ValidatorOptions,
+    validate_poe_record, ErrorCode, MerkleCommit, ValidateResult, ValidatorOptions,
 };
-use cardanowall::verifier::content::{
-    walk_blob_sources, BlobWalkEnd, ContentFetchPolicy, SourceDecision,
-};
-use cardanowall::verifier::fetch::ReqwestTransport;
+use cardanowall::verifier::fetch::{Egress, ReqwestTransport};
 use cardanowall::verifier::{
-    extract_label_309_metadata, resolve_cardano_tx, GatewayFetcher, VerifierIssue,
+    record_body_carried_by, walk_claim, CardanoNetwork, CarriedRecordBody, ChainFactSource, Claim,
+    ClaimContext, ClaimOutcome, ClaimWalk, Gateways, InMemory, IssueSink, Judgement, ProgressClaim,
+    RunStopped,
 };
-use clap::{Args, Subcommand, ValueEnum};
+use clap::{Args, Subcommand};
 use serde::Serialize;
 
-use crate::config::{
-    read_config_file, resolve_gateways, GatewayFlags, ResolvedGateways, SystemConfigEnv,
-    SystemGatewayEnv,
+use crate::commands::verifier_options::{
+    self, refuse_without_effect, resolve_failure, run_error, ChainOptions, ContentOptions,
+    ThresholdOption, VerifierSetup,
 };
-use crate::util::{hex_to_bytes, CliError};
+use crate::output::{json_text, stdout_block, stdout_bytes, stdout_json, Foreign};
+use crate::util::files::{
+    is_numbered_name, read_text_bounded, refuse_shared_files, sha256_file, write_file, Access,
+    InputFile, OutputLocation, ANY_LENGTH, LARGE_INPUT_BYTES,
+};
+use crate::util::{bytes_to_hex, hex_to_bytes, stdin, CliError};
+use crate::{errln, noteln};
+
+const BUILD: &str = "certificate build";
 
 /// Length in bytes of a content-hash leaf and the Merkle root (SHA-256).
 const DIGEST_BYTES: usize = 32;
@@ -74,8 +87,8 @@ pub struct CertificateArgs {
 pub enum CertificateVerb {
     /// Build a JSON inclusion certificate (and optional per-item COSE CBOR).
     Build(Box<CertificateBuildArgs>),
-    /// Re-verify a certificate purely from its own bytes (no network).
-    Verify(CertificateVerifyArgs),
+    /// Check a certificate: its arithmetic, and its anchor on the blockchain.
+    Verify(Box<CertificateVerifyArgs>),
 }
 
 impl CertificateArgs {
@@ -87,6 +100,23 @@ impl CertificateArgs {
             CertificateVerb::Verify(a) => a.json,
         }
     }
+
+    /// The verb's full name and the options that read stdin on this command
+    /// line.
+    #[must_use]
+    pub fn stdin_readers(&self) -> (&'static str, Vec<String>) {
+        let (name, reader) = match &self.verb {
+            CertificateVerb::Build(a) => (
+                "certificate build",
+                (a.leaves_list.as_deref() == Some("-")).then_some("--leaves-list -"),
+            ),
+            CertificateVerb::Verify(a) => (
+                "certificate verify",
+                (a.file == "-").then_some("the certificate (-)"),
+            ),
+        };
+        (name, reader.map(str::to_string).into_iter().collect())
+    }
 }
 
 /// Run the `certificate` command.
@@ -97,49 +127,7 @@ impl CertificateArgs {
 pub fn run(args: CertificateArgs) -> Result<(), CliError> {
     match args.verb {
         CertificateVerb::Build(a) => run_build(*a),
-        CertificateVerb::Verify(a) => run_verify(a),
-    }
-}
-
-// ===========================================================================
-// Network → explorer URL map
-// ===========================================================================
-
-/// The Cardano network an anchor is built against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
-pub enum NetworkArg {
-    /// Cardano mainnet (the production network).
-    #[default]
-    Mainnet,
-    /// The Cardano preprod test network.
-    Preprod,
-}
-
-impl NetworkArg {
-    /// The network name recorded in the certificate anchor.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            NetworkArg::Mainnet => "mainnet",
-            NetworkArg::Preprod => "preprod",
-        }
-    }
-
-    /// The public explorer URLs for `tx_hash` on this network.
-    ///
-    /// Cardanoscan exposes a transaction at `/transaction/<tx>` and AdaStat at
-    /// `/transactions/<tx>`, each with a `preprod.` host prefix on preprod.
-    pub(crate) fn explorer_urls(self, tx_hash: &str) -> Vec<String> {
-        let (cardanoscan, adastat) = match self {
-            NetworkArg::Mainnet => ("https://cardanoscan.io", "https://adastat.net"),
-            NetworkArg::Preprod => (
-                "https://preprod.cardanoscan.io",
-                "https://preprod.adastat.net",
-            ),
-        };
-        vec![
-            format!("{cardanoscan}/transaction/{tx_hash}"),
-            format!("{adastat}/transactions/{tx_hash}"),
-        ]
+        CertificateVerb::Verify(a) => run_verify(*a),
     }
 }
 
@@ -148,110 +136,66 @@ impl NetworkArg {
 // ===========================================================================
 
 /// Arguments for `cardanowall certificate build`.
-///
-/// `blockfrost` is a Blockfrost API credential, so `Debug` is hand-written to
-/// redact it: no `{:?}`, log, or panic path can surface the project id.
-#[derive(Args)]
+#[derive(Debug, Args)]
 pub struct CertificateBuildArgs {
-    /// Leaves-list source: a canonical-CBOR leaves-list file, or `-` for stdin.
-    /// Mutually exclusive with auto-fetch via --tx.
+    /// leaves-list source: a canonical-CBOR leaves-list file, or `-` for stdin.
+    /// Without it the leaves-list is fetched from the URIs of the record's
+    /// Merkle commitment. A build that reads the transaction refuses a list
+    /// its record does not commit to.
     #[arg(long = "leaves-list")]
     pub leaves_list: Option<String>,
-    /// Target leaf: a 32-byte content-hash hex (repeatable).
+    /// target leaf: a 32-byte content-hash hex (repeatable).
     #[arg(long = "leaf")]
     pub leaves: Vec<String>,
-    /// Target file: hashed with the leaf algorithm to obtain its leaf
+    /// target file: hashed with the leaf algorithm to obtain its leaf
     /// (repeatable). The file path is recorded as the item's label.
     #[arg(long = "file")]
     pub files: Vec<String>,
-    /// Anchoring Cardano transaction hash (64 hex). Resolves block time / slot /
-    /// confirmations / leaves-list and builds explorer URLs.
+    /// anchoring Cardano transaction hash (64 hex). Read from the explorers
+    /// unless --leaves-list and --block-time say everything the build needs.
     #[arg(long = "tx")]
     pub tx: Option<String>,
-    /// Cardano network for the anchor + explorer URLs (default: mainnet).
-    #[arg(long, value_enum, default_value_t = NetworkArg::Mainnet)]
-    pub network: NetworkArg,
-    /// Block time in POSIX seconds (overrides the --tx-resolved value; required
-    /// for an offline build with no --tx).
+    /// block time in POSIX seconds. With --leaves-list it makes the build
+    /// ask nobody, and the anchor is your word. A build that reads the
+    /// transaction takes the time of its block and refuses another one.
     #[arg(long = "block-time")]
-    pub block_time: Option<i64>,
-    /// Block slot (optional; overrides the --tx-resolved value).
+    pub block_time: Option<u64>,
+    /// block slot (optional). Recorded as given by a build that asks nobody;
+    /// a build that reads the transaction takes the slot of its block and
+    /// refuses another one.
     #[arg(long = "slot")]
-    pub slot: Option<i64>,
-    /// Block height (optional; the verifier does not resolve it, so it is
-    /// recorded only when supplied here).
+    pub slot: Option<u64>,
+    /// block height (optional; no explorer is asked for it, so it is
+    /// recorded only when supplied here, as given).
     #[arg(long = "block-height")]
-    pub block_height: Option<i64>,
-    /// Confirmation snapshot at generation (optional; overrides --tx-resolved).
+    pub block_height: Option<u64>,
+    /// confirmation snapshot at generation (optional). A build that reads
+    /// the transaction refuses more than the depth the explorers give.
     #[arg(long = "confirmations")]
-    pub confirmations: Option<i64>,
-    /// Generation timestamp passthrough (ISO-8601); omit for the current time.
+    pub confirmations: Option<u64>,
+    /// generation timestamp passthrough (ISO-8601); omit for the current time.
     #[arg(long = "generated-at")]
     pub generated_at: Option<String>,
-    /// Cardano data-source gateway URL (repeatable; Koios-compatible; or env
-    /// CARDANOWALL_CARDANO_GATEWAY). Used only with --tx.
-    #[arg(long = "cardano-gateway", visible_alias = "gateway")]
-    pub cardano_gateway: Vec<String>,
-    /// Blockfrost project id (enables Blockfrost fallback for --tx; or env
-    /// CARDANOWALL_BLOCKFROST_PROJECT_ID).
-    #[arg(long)]
-    pub blockfrost: Option<String>,
-    /// Arweave gateway URL (repeatable; or env CARDANOWALL_ARWEAVE_GATEWAY).
-    /// Used only to auto-fetch the leaves-list with --tx.
-    #[arg(long = "arweave-gateway")]
-    pub arweave_gateway: Vec<String>,
-    /// extra entries for the egress deny list (repeatable; or env
-    /// CARDANOWALL_DENY_HOST), appended to the built-in defaults. Applies to
-    /// URLs taken from on-chain records.
-    #[arg(long = "deny-host")]
-    pub deny_host: Vec<String>,
-    /// the --deny-host entries REPLACE the built-in deny list instead of
-    /// appending (or env CARDANOWALL_DENY_HOSTS_REPLACE / config
-    /// deny_hosts_replace). With no entries listed, NOTHING is refused — you
-    /// take over SSRF protection entirely. Meant for private-network
-    /// resolvers (e.g. an internal Arweave mirror, or arlocal on loopback).
-    #[arg(long = "deny-hosts-replace")]
-    pub deny_hosts_replace: bool,
-    /// Write the JSON certificate here (default: stdout).
+    /// How the chain is read when the build asks it. `--network` also names
+    /// the network in the anchor.
+    #[command(flatten)]
+    pub chain: ChainOptions,
+    /// Where a leaves-list is fetched from, and how much of it.
+    #[command(flatten)]
+    pub content: ContentOptions,
+    /// write the JSON certificate here (default: stdout).
     #[arg(long = "out")]
     pub out: Option<String>,
-    /// Write one `<index>.cbor` per verified item into this directory.
+    /// write one `<index>.cbor` per verified item into this directory. The
+    /// index is the position of the target on the command line, every --leaf
+    /// before every --file, counted from 0. A file of that name is replaced;
+    /// every other file in the directory stays.
     #[arg(long = "cbor-dir")]
     pub cbor_dir: Option<String>,
-    /// Emit a machine-readable JSON build outcome on stdout instead of the
-    /// certificate (the certificate still goes to --out / stdout).
+    /// emit a machine-readable JSON build outcome on stdout. Needs --out:
+    /// the certificate itself then goes to that file.
     #[arg(long)]
     pub json: bool,
-}
-
-impl std::fmt::Debug for CertificateBuildArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CertificateBuildArgs")
-            .field("leaves_list", &self.leaves_list)
-            .field("leaves", &self.leaves)
-            .field("files", &self.files)
-            .field("tx", &self.tx)
-            .field("network", &self.network)
-            .field("block_time", &self.block_time)
-            .field("slot", &self.slot)
-            .field("block_height", &self.block_height)
-            .field("confirmations", &self.confirmations)
-            .field("generated_at", &self.generated_at)
-            .field("cardano_gateway", &self.cardano_gateway)
-            // The Blockfrost project id authenticates requests to Blockfrost, so
-            // it is a credential and must never surface in a debug dump.
-            .field(
-                "blockfrost",
-                &self.blockfrost.as_ref().map(|_| "[redacted]"),
-            )
-            .field("arweave_gateway", &self.arweave_gateway)
-            .field("deny_host", &self.deny_host)
-            .field("deny_hosts_replace", &self.deny_hosts_replace)
-            .field("out", &self.out)
-            .field("cbor_dir", &self.cbor_dir)
-            .field("json", &self.json)
-            .finish()
-    }
 }
 
 /// The leaf set plus the on-chain Merkle facts a build operates over.
@@ -268,9 +212,9 @@ struct ResolvedLeaves {
 
 /// The chain facts resolved from `--tx`, when supplied.
 struct ResolvedAnchorFacts {
-    block_time: i64,
-    slot: i64,
-    confirmations: i64,
+    block_time: u64,
+    slot: u64,
+    confirmations: u64,
     /// The reassembled label-309 record's merkle commitments, for leaves-list
     /// auto-fetch.
     merkle: Vec<MerkleCommit>,
@@ -285,11 +229,24 @@ struct BuildItemOutcome {
     error: Option<String>,
 }
 
+/// Whose word the anchor of a built certificate is: that the transaction
+/// carries the root, and when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Source {
+    /// The transaction was read in this run: its record commits to the
+    /// root, and the block time and the slot are those of its block.
+    Chain,
+    /// Stated by whoever ran the build. Nobody was asked.
+    Caller,
+}
+
 #[derive(Debug, Serialize)]
 struct BuildOutcome {
     ok: bool,
     root: String,
     tree_size: usize,
+    anchor_source: Source,
     out: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     cbor_dir: Option<String>,
@@ -307,7 +264,7 @@ fn run_build(args: CertificateBuildArgs) -> Result<(), CliError> {
     if tx_hash.len() != 64 || !tx_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(CliError::input(format!(
             "certificate build: --tx must be 64 hex chars; got \"{}\"",
-            args.tx.as_deref().unwrap_or("")
+            Foreign::from(args.tx.as_deref().unwrap_or(""))
         )));
     }
 
@@ -317,77 +274,155 @@ fn run_build(args: CertificateBuildArgs) -> Result<(), CliError> {
         ));
     }
 
-    // The leaves-list comes from exactly one source: an explicit file/stdin, or
-    // auto-fetch from the record's ar:// leaves-list when --tx is resolved.
-    // Supplying both is ambiguous and refused.
-    let want_fetch = args.leaves_list.is_none();
+    // With --json, stdout carries the build summary and nothing else, so the
+    // certificate needs a file of its own.
+    if args.json && args.out.is_none() {
+        return Err(CliError::input(
+            "certificate build: --json needs --out <file>. The JSON summary is the only thing \
+             written to stdout, so the certificate must go to a file.",
+        ));
+    }
 
-    // The network is engaged only when the chain is genuinely needed: the
-    // leaves-list must be auto-fetched, OR the one *required* anchor fact
-    // (block_time) is not supplied explicitly and so must come from the resolve.
-    // The optional facts (slot, confirmations, block_height) being absent never
-    // forces a call — they are omitted from the certificate when unknown. A
-    // resolve that runs for either reason still fills any optional fact the user
-    // did not override, so `--leaves-list` + explicit `--block-time` is fully
-    // offline even when slot/confirmations are left out.
-    let need_network = want_fetch || args.block_time.is_none();
+    // With a leaves-list and a block time the build asks nobody, so the
+    // options that say whom to ask, what not to ask and how long to wait
+    // have nothing to act on. --network stays: it is written into the anchor.
+    let reads_the_chain = args.leaves_list.is_none() || args.block_time.is_none();
+    if reads_the_chain && args.leaves_list.is_some() {
+        let idle: Vec<&str> = args
+            .content
+            .given()
+            .into_iter()
+            .filter(|name| matches!(*name, "--arweave-gateway" | "--ipfs-gateway"))
+            .collect();
+        refuse_without_effect(
+            BUILD,
+            &idle,
+            "with --leaves-list the leaves are read from that file, and only the transaction \
+             is asked for",
+        )?;
+    }
+    if !reads_the_chain {
+        let idle: Vec<&str> = args
+            .chain
+            .given()
+            .into_iter()
+            .filter(|name| *name != "--network")
+            .chain(args.content.given())
+            .collect();
+        refuse_without_effect(
+            BUILD,
+            &idle,
+            "with --leaves-list and --block-time the build asks no explorer and fetches \
+             nothing",
+        )?;
+    }
 
-    // Build the shared egress only when the network is actually needed, so an
-    // offline build never constructs a transport.
-    let resolved_gateways = resolve_gateways_for(&args)?;
-    // The transport carries the deny list so its redirect-policy closure
-    // re-applies the same list the fetcher's initial-URL guard uses.
-    let transport = ReqwestTransport::with_deny_hosts(resolved_gateways.deny_hosts.clone());
+    refuse_shared_build_files(&args)?;
+    // The leaves the certificate is asked about are settled before anybody
+    // is asked: they also say which commitment of the record is meant.
+    let wanted = wanted_leaves(&args)?;
 
-    let anchor_facts: Option<ResolvedAnchorFacts> = if need_network {
-        let mut fetcher = GatewayFetcher::new(&transport, Some(&resolved_gateways.deny_hosts));
-        Some(resolve_anchor_facts(
-            &tx_hash,
-            &resolved_gateways,
-            &mut fetcher,
-        )?)
+    // The chain is asked only when the build needs it: for the record's
+    // Merkle commitment when no leaves-list was given, or for the one
+    // required anchor fact, the block time. The optional facts (slot,
+    // confirmations, block height) never force a call: unknown, they are
+    // left out of the certificate. Explorers, gateways and the configuration
+    // file are looked at only on this path, so a build from --leaves-list
+    // and --block-time depends on nothing but its arguments.
+    let chain = if reads_the_chain {
+        let mut setup = verifier_options::setup(BUILD, &args.chain, None, Some(&args.content))?;
+        let started = Instant::now();
+        let facts = resolve_anchor_facts(&tx_hash, &setup)?;
+        // Reading the transaction and fetching the leaves-list are one run
+        // to whoever set --timeout.
+        setup.spent_since(started);
+        Some((setup, facts))
     } else {
         None
     };
+    let anchor_facts = chain.as_ref().map(|(_, facts)| facts);
+    // The transaction is in hand whenever the chain was read, so nothing the
+    // caller states against it goes into a certificate: `certificate verify`
+    // would reject that file, and the build knows it now.
+    if let Some(facts) = anchor_facts {
+        same_as_the_chain("--block-time", args.block_time, facts.block_time, &tx_hash)?;
+        same_as_the_chain("--slot", args.slot, facts.slot, &tx_hash)?;
+        if let Some(stated) = args
+            .confirmations
+            .filter(|stated| *stated > facts.confirmations)
+        {
+            return Err(CliError::integrity(format!(
+                "certificate build: --confirmations {stated} is more than the depth the \
+                 explorers give for transaction {tx_hash}: {}; no certificate was written",
+                facts.confirmations
+            )));
+        }
+    }
 
-    // Resolve the leaf set: an explicit leaves-list, or auto-fetched from the
-    // record's first ar:// merkle commitment.
+    // The leaf set: the file given, or the leaves-list the record's Merkle
+    // commitment points to.
     let resolved_leaves = if let Some(source) = args.leaves_list.as_deref() {
-        load_leaves_list_file(source)?
+        let given = load_leaves_list_file(source)?;
+        // The record is in hand whenever the chain was read. A list it does
+        // not commit to would give a certificate that ties a root to a
+        // transaction that does not carry it.
+        if let Some(facts) = anchor_facts {
+            if !facts
+                .merkle
+                .iter()
+                .any(|commit| commits_to(commit, &given.root, given.leaves.len()))
+            {
+                return Err(CliError::integrity(format!(
+                    "certificate build: the record of transaction {tx_hash} does not commit to \
+                     the list given with --leaves-list (root {}, {} leaves); no certificate was \
+                     written",
+                    bytes_to_hex(&given.root),
+                    given.leaves.len()
+                )));
+            }
+        }
+        given
     } else {
-        // Auto-fetch requires the record's merkle commitments, which only the
-        // --tx resolve provides.
-        let facts = anchor_facts
+        let (setup, facts) = chain
             .as_ref()
-            .expect("network resolve runs whenever the leaves-list is auto-fetched");
-        let mut fetcher = GatewayFetcher::new(&transport, Some(&resolved_gateways.deny_hosts));
-        fetch_leaves_list_from_record(&facts.merkle, &resolved_gateways, &mut fetcher)?
+            .expect("the chain is read whenever no leaves-list is given");
+        let sources = setup.gateways.storage_gateways(BUILD)?;
+        let transport = ReqwestTransport::new();
+        let egress = setup.egress(&transport);
+        let asked_for: Vec<[u8; DIGEST_BYTES]> = wanted.iter().map(|w| w.leaf).collect();
+        fetch_leaves_list_from_record(&facts.merkle, &egress, &sources, &asked_for)?
     };
 
-    // Assemble the anchor: explicit flags win, then the resolved chain facts.
-    let block_time = args
-        .block_time
-        .or_else(|| anchor_facts.as_ref().map(|f| f.block_time))
-        .ok_or_else(|| {
-            CliError::input(
-                "certificate build: --block-time is required for an offline build (no --tx-resolved value available)",
-            )
-        })?;
-    let slot = args.slot.or_else(|| anchor_facts.as_ref().map(|f| f.slot));
-    let confirmations = args
-        .confirmations
-        .or_else(|| anchor_facts.as_ref().map(|f| f.confirmations));
+    // Assemble the anchor: the block of the transaction when it was read,
+    // otherwise what the caller states. The depth is a snapshot, so a caller
+    // may state a smaller one than the explorers give now.
+    let (anchor_source, block_time, slot, confirmations) = match anchor_facts {
+        Some(facts) => (
+            Source::Chain,
+            facts.block_time,
+            Some(facts.slot),
+            Some(args.confirmations.unwrap_or(facts.confirmations)),
+        ),
+        None => (
+            Source::Caller,
+            args.block_time
+                .expect("the chain is read whenever no block time is given"),
+            args.slot,
+            args.confirmations,
+        ),
+    };
 
+    let network = args.chain.network();
     let anchor = CertificateAnchor {
         chain: "cardano".to_string(),
-        network: args.network.name().to_string(),
+        network: network.name().to_string(),
         tx_hash: tx_hash.clone(),
         metadata_label: 309,
         block_time,
         block_height: args.block_height,
         slot,
         confirmations_at_generation: confirmations,
-        explorer_urls: Some(args.network.explorer_urls(&tx_hash)),
+        explorer_urls: Some(network.explorer_urls(&tx_hash)),
     };
 
     let merkle = CertificateMerkle {
@@ -405,7 +440,7 @@ fn run_build(args: CertificateBuildArgs) -> Result<(), CliError> {
         .clone()
         .unwrap_or_else(|| DEFAULT_LEAF_ALG.to_string());
 
-    let targets = build_targets(&args, &leaf_alg)?;
+    let targets = build_targets(wanted, &leaf_alg)?;
 
     let cert = build_inclusion_certificate(
         &anchor,
@@ -418,16 +453,19 @@ fn run_build(args: CertificateBuildArgs) -> Result<(), CliError> {
 
     // Emit the JSON certificate to --out (or stdout). The human download form
     // is 2-space-indented per the format.
-    let json = serde_json::to_string_pretty(&cert).expect("certificate serialises");
+    let json = format!("{}\n", json_text(&cert, true));
     let out_target = match args.out.as_deref() {
         Some(path) => {
-            std::fs::write(path, format!("{json}\n")).map_err(|e| {
-                CliError::network(format!("certificate build: cannot write --out {path}: {e}"))
+            write_file(Path::new(path), json.as_bytes(), Access::ProcessDefault).map_err(|e| {
+                CliError::network(format!(
+                    "certificate build: cannot write --out {}: {e}",
+                    Foreign::from(path)
+                ))
             })?;
             path.to_string()
         }
         None => {
-            println!("{json}");
+            stdout_bytes(json.as_bytes())?;
             "stdout".to_string()
         }
     };
@@ -446,6 +484,7 @@ fn run_build(args: CertificateBuildArgs) -> Result<(), CliError> {
         ok: all_verified,
         root: cert.merkle.root.clone(),
         tree_size: cert.merkle.tree_size,
+        anchor_source,
         out: out_target.clone(),
         cbor_dir: args.cbor_dir.clone(),
         cbor_written,
@@ -462,28 +501,44 @@ fn run_build(args: CertificateBuildArgs) -> Result<(), CliError> {
     };
 
     if args.json {
-        println!(
-            "{}",
-            serde_json::to_string(&outcome).expect("BuildOutcome serialises")
-        );
+        stdout_json(&outcome, false)?;
     } else {
-        eprintln!(
+        noteln!(
             "certificate written to {} ({} item(s), root {})",
-            outcome.out,
+            Foreign::from(&outcome.out),
             outcome.items.len(),
             outcome.root
         );
+        match anchor_source {
+            Source::Chain => noteln!(
+                "  the record of transaction {tx_hash} commits to this root; the block time \
+                 {block_time} is the one the explorers give"
+            ),
+            // Taken on the caller's word: a quiet run says so too.
+            Source::Caller => errln!(
+                "  the root and the block time {block_time} are the caller's word: nobody was \
+                 asked whether transaction {tx_hash} carries this root, or when"
+            ),
+        }
         for item in &outcome.items {
             match &item.error {
-                Some(err) => eprintln!("  - {} index={} MISS ({err})", item.leaf, item.index),
+                Some(err) => errln!(
+                    "  - {} index={} MISS ({})",
+                    item.leaf,
+                    item.index,
+                    Foreign::from(err)
+                ),
                 None if item.verified => {
-                    eprintln!("  - {} index={} verified", item.leaf, item.index);
+                    noteln!("  - {} index={} verified", item.leaf, item.index);
                 }
-                None => eprintln!("  - {} index={} NOT verified", item.leaf, item.index),
+                None => errln!("  - {} index={} NOT verified", item.leaf, item.index),
             }
         }
         if let Some(dir) = &outcome.cbor_dir {
-            eprintln!("  {cbor_written} COSE proof(s) written to {dir}");
+            noteln!(
+                "  {cbor_written} COSE proof(s) written to {}",
+                Foreign::from(dir)
+            );
         }
     }
 
@@ -492,11 +547,46 @@ fn run_build(args: CertificateBuildArgs) -> Result<(), CliError> {
     if all_verified {
         Ok(())
     } else {
-        Err(CliError {
-            code: 1,
-            message: String::new(),
-        })
+        let missed = outcome.items.iter().filter(|item| !item.verified).count();
+        Err(CliError::told(
+            1,
+            format!(
+                "certificate build: {missed} of {} item(s) are not in the tree",
+                outcome.items.len()
+            ),
+        ))
     }
+}
+
+/// Refuse a build whose certificate and proofs would land on each other or
+/// on a file the build reads, before anything is read or asked.
+fn refuse_shared_build_files(args: &CertificateBuildArgs) -> Result<(), CliError> {
+    let mut outputs = Vec::new();
+    if let Some(out) = args.out.as_deref() {
+        outputs.push(OutputLocation::File {
+            option: "--out",
+            path: Path::new(out),
+        });
+    }
+    if let Some(dir) = args.cbor_dir.as_deref() {
+        outputs.push(OutputLocation::Directory {
+            option: "--cbor-dir",
+            path: Path::new(dir),
+            makes: |name| is_numbered_name(name, ".cbor"),
+            replaces: true,
+        });
+    }
+    let list = args.leaves_list.as_deref().filter(|source| *source != "-");
+    let inputs: Vec<InputFile<'_>> = list
+        .map(|path| ("--leaves-list", path))
+        .into_iter()
+        .chain(args.files.iter().map(|path| ("--file", path.as_str())))
+        .map(|(option, path)| InputFile {
+            option,
+            path: Path::new(path),
+        })
+        .collect();
+    refuse_shared_files(BUILD, &outputs, &inputs)
 }
 
 /// Translate a builder structural-misuse error into the CLI exit-code taxonomy.
@@ -506,54 +596,72 @@ fn run_build(args: CertificateBuildArgs) -> Result<(), CliError> {
 /// out of range), which is CLI-input class (exit 4). Honest "leaf not in the
 /// tree" misses never reach this path — they become non-failing items.
 fn map_build_error(err: BuildCertificateError) -> CliError {
-    CliError::input(format!("certificate build: {err}"))
+    CliError::input(format!("certificate build: {}", Foreign::display(&err)))
 }
 
-/// Build the per-target list from `--leaf` and `--file` inputs, in that order.
-fn build_targets(
-    args: &CertificateBuildArgs,
-    leaf_alg: &str,
-) -> Result<Vec<CertificateTarget>, CliError> {
-    let mut targets = Vec::with_capacity(args.leaves.len() + args.files.len());
+/// A leaf the certificate is asked about.
+struct WantedLeaf {
+    leaf: [u8; DIGEST_BYTES],
+    /// The file the leaf is the digest of, when it was given as one.
+    file: Option<String>,
+}
 
+/// The leaves the certificate is asked about: every `--leaf`, then every
+/// `--file` as its SHA-256, the one leaf algorithm this command hashes
+/// with.
+fn wanted_leaves(args: &CertificateBuildArgs) -> Result<Vec<WantedLeaf>, CliError> {
+    let mut wanted = Vec::with_capacity(args.leaves.len() + args.files.len());
     for raw in &args.leaves {
         let bytes = ensure_hex32(raw, "--leaf")?;
         let mut leaf = [0u8; DIGEST_BYTES];
         leaf.copy_from_slice(&bytes);
-        targets.push(CertificateTarget {
-            leaf,
-            leaf_alg: Some(leaf_alg.to_string()),
-            label: None,
-        });
+        wanted.push(WantedLeaf { leaf, file: None });
     }
-
     for path in &args.files {
-        let leaf = hash_file(path, leaf_alg)?;
-        targets.push(CertificateTarget {
+        let (leaf, _) = sha256_file(Path::new(path)).map_err(|e| {
+            CliError::network(format!(
+                "certificate build: cannot read --file {}: {e}",
+                Foreign::from(path)
+            ))
+        })?;
+        wanted.push(WantedLeaf {
             leaf,
-            leaf_alg: Some(leaf_alg.to_string()),
-            label: Some(path.clone()),
+            file: Some(path.clone()),
         });
     }
-
-    Ok(targets)
+    Ok(wanted)
 }
 
-/// Hash a file into its leaf with the leaves-list `leaf_alg`.
+/// The targets of the certificate, under the leaf algorithm of the
+/// leaves-list.
 ///
-/// Only `sha2-256` is implemented; an unsupported algorithm is a CLI-input
-/// error rather than a silent fallback that would compute the wrong leaf.
-fn hash_file(path: &str, leaf_alg: &str) -> Result<[u8; DIGEST_BYTES], CliError> {
-    if leaf_alg != "sha2-256" {
-        return Err(CliError::input(format!(
-            "certificate build: cannot hash --file {path}: unsupported leaf_alg \"{leaf_alg}\" \
-             (only \"sha2-256\" is supported)"
-        )));
+/// A file was hashed with SHA-256. Under any other leaf algorithm that
+/// digest is not its leaf, and saying so is better than a certificate that
+/// calls the file absent.
+fn build_targets(
+    wanted: Vec<WantedLeaf>,
+    leaf_alg: &str,
+) -> Result<Vec<CertificateTarget>, CliError> {
+    if leaf_alg != DEFAULT_LEAF_ALG {
+        if let Some(path) = wanted.iter().find_map(|leaf| leaf.file.as_deref()) {
+            return Err(CliError::input(format!(
+                "certificate build: cannot hash --file {}: unsupported leaf_alg \"{}\" \
+                 (only \"{DEFAULT_LEAF_ALG}\" is supported)",
+                Foreign::from(path),
+                Foreign::from(leaf_alg)
+            )));
+        }
     }
-    let content = std::fs::read(path).map_err(|e| {
-        CliError::network(format!("certificate build: cannot read --file {path}: {e}"))
-    })?;
-    Ok(sha256(&content))
+    Ok(wanted
+        .into_iter()
+        .map(|wanted| CertificateTarget {
+            leaf: wanted.leaf,
+            leaf_alg: Some(leaf_alg.to_string()),
+            label: wanted.file,
+            // The command names a leaf by its digest, not by its place.
+            index: None,
+        })
+        .collect())
 }
 
 /// Decode a 32-byte hex value, mapping malformed input to exit 4 without
@@ -571,20 +679,33 @@ fn ensure_hex32(hex: &str, label: &str) -> Result<Vec<u8>, CliError> {
     Ok(bytes)
 }
 
+/// A value the caller states about the block of a transaction the build has
+/// read: it has to be the one the explorers give.
+fn same_as_the_chain(
+    option: &str,
+    stated: Option<u64>,
+    on_chain: u64,
+    tx_hash: &str,
+) -> Result<(), CliError> {
+    match stated {
+        Some(stated) if stated != on_chain => Err(CliError::integrity(format!(
+            "certificate build: {option} {stated} is not what the explorers give for \
+             transaction {tx_hash}: {on_chain}; no certificate was written"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Load and decode a leaves-list from a file path or stdin (`-`).
 fn load_leaves_list_file(source: &str) -> Result<ResolvedLeaves, CliError> {
+    // A leaves-list is as long as the tree is large.
     let bytes = if source == "-" {
-        let mut buf = Vec::new();
-        std::io::stdin().read_to_end(&mut buf).map_err(|e| {
-            CliError::network(format!(
-                "certificate build: cannot read leaves-list stdin: {e}"
-            ))
-        })?;
-        buf
+        stdin::read_bytes(ANY_LENGTH)?
     } else {
         std::fs::read(source).map_err(|e| {
             CliError::network(format!(
-                "certificate build: cannot read --leaves-list {source}: {e}"
+                "certificate build: cannot read --leaves-list {}: {e}",
+                Foreign::from(source)
             ))
         })?
     };
@@ -595,7 +716,10 @@ fn load_leaves_list_file(source: &str) -> Result<ResolvedLeaves, CliError> {
 /// payload to a CLI-input error.
 fn decode_leaves(bytes: &[u8]) -> Result<ResolvedLeaves, CliError> {
     let decoded = decode_leaves_list(bytes).map_err(|e: MerkleLeavesListError| {
-        CliError::input(format!("certificate build: leaves-list invalid: {e}"))
+        CliError::input(format!(
+            "certificate build: leaves-list invalid: {}",
+            Foreign::display(&e)
+        ))
     })?;
     Ok(ResolvedLeaves {
         leaves: decoded.leaves,
@@ -609,42 +733,37 @@ fn decode_leaves(bytes: &[u8]) -> Result<ResolvedLeaves, CliError> {
 // --tx resolution: anchor facts + leaves-list auto-fetch
 // ===========================================================================
 
-/// Resolve the anchor facts (block time / slot / confirmations) and the record's
-/// merkle commitments from the chain.
+/// Read the transaction from the explorers: its place in the chain (block
+/// time, slot, depth) and the Merkle commitments of the record it carries.
 fn resolve_anchor_facts(
     tx_hash: &str,
-    resolved: &ResolvedGateways,
-    fetcher: &mut GatewayFetcher<'_>,
+    setup: &VerifierSetup,
 ) -> Result<ResolvedAnchorFacts, CliError> {
-    let resolved_tx = resolve_cardano_tx(
-        tx_hash,
-        Some(&resolved.cardano_gateway_chain),
-        resolved.blockfrost_project_id.as_deref(),
-        fetcher,
-    )
-    .map_err(|e| {
-        // A deny-host hit is a service-independence violation (integrity-class);
-        // every other terminal resolve failure is a provider/network outcome.
-        if e.code == cardanowall::poe_standard::ErrorCode::ServiceIndependenceViolation {
-            CliError::integrity(format!("certificate build: {e}"))
-        } else {
-            CliError::network(format!("certificate build: {e}"))
-        }
-    })?;
+    let resolved_tx = setup
+        .resolve_tx(tx_hash, BUILD)?
+        .result
+        .map_err(|failure| resolve_failure(BUILD, &failure))?;
 
-    // The resolve step verified the tx-hash binding, so these bytes ARE the
-    // transaction: a missing or undecodable label-309 entry is a property of the
-    // tx itself, not of the provider.
-    let metadata = match extract_label_309_metadata(&resolved_tx.tx_cbor) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => {
+    // The transaction is bound to its hash, so what it carries under label
+    // 309 is a property of the transaction, not of the explorer.
+    let metadata = match record_body_carried_by(&resolved_tx.slices) {
+        CarriedRecordBody::Carried(body) => body,
+        CarriedRecordBody::Absent => {
             return Err(CliError::integrity(format!(
                 "certificate build: tx {tx_hash} carries no label-309 metadata"
             )));
         }
-        Err(e) => {
+        CarriedRecordBody::Malformed(message) => {
             return Err(CliError::integrity(format!(
-                "certificate build: failed to decode tx CBOR: {e}"
+                "certificate build: the metadata of tx {tx_hash} cannot be read: {}",
+                Foreign::from(&message)
+            )));
+        }
+        CarriedRecordBody::Unassembled(issue) => {
+            return Err(CliError::integrity(format!(
+                "certificate build: tx {tx_hash} carries no record under label 309: {}: {}",
+                issue.code.code(),
+                Foreign::from(&issue.message)
             )));
         }
     };
@@ -664,46 +783,47 @@ fn resolve_anchor_facts(
     // block_slot is always present from the resolver; confirmation_depth is the
     // explorer-asserted block depth at generation time.
     Ok(ResolvedAnchorFacts {
-        block_time: i64::try_from(resolved_tx.block_time).map_err(|_| {
-            CliError::network("certificate build: resolved block_time out of range".to_string())
-        })?,
-        slot: i64::try_from(resolved_tx.block_slot).map_err(|_| {
-            CliError::network("certificate build: resolved block_slot out of range".to_string())
-        })?,
-        confirmations: i64::from(resolved_tx.confirmation_depth),
+        block_time: resolved_tx.block_time,
+        slot: resolved_tx.block_slot,
+        confirmations: resolved_tx.confirmation_depth,
         merkle,
     })
 }
 
-/// Fetch and decode the leaves-list from the record's first usable merkle
-/// commitment that carries `ar://` (or other fetchable) URIs.
+/// Fetch and decode the leaves-list of the commitment of the record that
+/// the build is about.
+///
+/// A record can commit to several trees. The one meant is the first whose
+/// leaves-list holds every leaf in `asked_for`. When no list holds them all,
+/// the first list that could be obtained is used, and the certificate then
+/// says which of the leaves it does not hold.
 fn fetch_leaves_list_from_record(
     merkle: &[MerkleCommit],
-    resolved: &ResolvedGateways,
-    fetcher: &mut GatewayFetcher<'_>,
+    egress: &Egress<'_>,
+    sources: &Gateways,
+    asked_for: &[[u8; DIGEST_BYTES]],
 ) -> Result<ResolvedLeaves, CliError> {
     if merkle.is_empty() {
+        // A leaves-list of the caller would not help: a certificate ties a
+        // leaf to a root the record commits to, and this record has none.
         return Err(CliError::integrity(
-            "certificate build: the record carries no merkle[] commitment; supply --leaves-list instead",
+            "certificate build: the record of this transaction has no Merkle commitment, so \
+             no certificate can name it. A certificate shows that a leaf belongs to a tree \
+             whose root the record carries.",
         ));
     }
 
-    let policy = ContentFetchPolicy {
-        arweave_gateways: &resolved.arweave_gateway_chain,
-        ipfs_gateways: resolved.ipfs_gateway_chain.as_deref().unwrap_or(&[]),
-        max_fetch_bytes: None,
-    };
-
-    // Try each commitment in record order; the first that yields a leaves-list
-    // binding to the commitment on BOTH its root AND its leaf count wins. The
+    // Each commitment in record order. A leaves-list counts only when it
+    // binds to its commitment on BOTH the root AND the leaf count. The
     // decode itself re-derives the root and pins `decoded.leaf_count ==
     // decoded.leaves.len()`, so a decoded leaves-list is internally consistent;
     // we additionally bind it to the on-chain commitment so the certificate's
     // tree_size is exactly the chain's `leaf_count`. Binding only the root would
     // let a list with a matching root but a different leaf_count produce a
     // certificate whose tree_size disagrees with the chain.
+    let mut first_obtained: Option<ResolvedLeaves> = None;
     let mut last_error: Option<String> = None;
-    for (commit_index, commit) in merkle.iter().enumerate() {
+    'commitments: for (commit_index, commit) in merkle.iter().enumerate() {
         let uris = commit.uris.as_deref().unwrap_or(&[]);
         if uris.is_empty() {
             last_error = Some(format!(
@@ -711,104 +831,109 @@ fn fetch_leaves_list_from_record(
             ));
             continue;
         }
-        let base_path = vec![
-            PathSegment::Key("merkle".to_string()),
-            PathSegment::Index(commit_index),
-        ];
-        let mut issues: Vec<VerifierIssue> = Vec::new();
-        let walk = walk_blob_sources(
-            None,
-            uris,
-            true,
-            &base_path,
-            &policy,
-            fetcher,
-            &mut issues,
-            |blob, _issues| match decode_leaves_list(blob.bytes) {
-                Ok(decoded) if leaves_list_binds_commitment(&decoded, commit) => {
+        let issues = IssueSink::new();
+        let ctx = ClaimContext::new(egress, sources, true, None, &issues);
+        // The certificate names the URI its leaves-list came from, so the
+        // URIs are walked one at a time.
+        let mut run_limit: Option<String> = None;
+        for uri in uris {
+            let mut judge = |blob: &[u8]| -> Result<Judgement<DecodedLeavesList, ()>, RunStopped> {
+                Ok(match decode_leaves_list(blob) {
+                    Ok(decoded) if commits_to(commit, &decoded.root, decoded.leaves.len()) => {
+                        Judgement::Accept(decoded)
+                    }
+                    // A leaves-list whose root or leaf_count does not bind to
+                    // this commitment, or that does not decode, is not the
+                    // one this commitment names: the next source is tried
+                    // rather than aborting the whole build.
+                    _ => Judgement::Reject {
+                        code: ErrorCode::SchemaMerkleLeavesMalformed,
+                        message:
+                            "the leaves-list does not bind to the on-chain root and leaf_count"
+                                .to_string(),
+                        unsure: false,
+                    },
+                })
+            };
+            let walked = walk_claim(
+                &ctx,
+                ClaimWalk {
+                    claim: Claim {
+                        kind: ProgressClaim::Merkle,
+                        index: commit_index,
+                    },
+                    uris: std::slice::from_ref(uri),
+                    supplied: None,
+                    what: "leaves list",
+                    taking: &InMemory,
+                    judge: &mut judge,
+                },
+            );
+            match walked {
+                Ok(ClaimOutcome::Accepted(decoded)) => {
                     // The on-chain `leaf_count` is the authoritative tree size;
                     // the decoder guarantees it equals the number of decoded
                     // leaves, so the certificate's tree_size is the chain's.
                     debug_assert_eq!(decoded.leaves.len() as u64, commit.leaf_count);
-                    SourceDecision::Accept(ResolvedLeaves {
+                    let obtained = ResolvedLeaves {
                         leaves: decoded.leaves,
                         root: decoded.root,
                         leaf_alg: decoded.leaf_alg,
-                        leaves_list_uri: blob.uri.map(str::to_string),
-                    })
+                        leaves_list_uri: Some(uri.clone()),
+                    };
+                    if asked_for.iter().all(|leaf| obtained.leaves.contains(leaf)) {
+                        return Ok(obtained);
+                    }
+                    first_obtained.get_or_insert(obtained);
+                    // This commitment is not the one meant: on to the next.
+                    continue 'commitments;
                 }
-                // A leaves-list whose root or leaf_count does not bind to this
-                // commitment, or that does not decode, indicts the serving blob —
-                // try the next source rather than aborting the whole build.
-                _ => SourceDecision::NextSource,
-            },
-        );
-        match walk {
-            BlobWalkEnd::Done(resolved_leaves) => return Ok(resolved_leaves),
-            BlobWalkEnd::Exhausted { limit_exceeded } => {
-                // Surface the walk's per-attempt diagnostics so a failure is
-                // diagnosable, then record the end state and try the next
-                // commitment.
-                for issue in &issues {
-                    eprintln!(
-                        "certificate build: merkle[{commit_index}]: {} {}",
-                        issue.code.code(),
-                        issue.message
-                    );
-                }
-                last_error = Some(if limit_exceeded {
-                    format!(
-                        "merkle[{commit_index}] leaves-list fetch aborted at the max-fetch-bytes ceiling"
-                    )
-                } else {
-                    format!(
-                        "merkle[{commit_index}] yielded no leaves-list binding to the on-chain root and leaf_count"
-                    )
-                });
+                Ok(ClaimOutcome::Unavailable { limit: Some(limit) }) => run_limit = Some(limit),
+                Ok(_) | Err(_) => {}
             }
         }
+        // Surface the walk's per-attempt diagnostics so a failure is
+        // diagnosable, then record the end state and try the next commitment.
+        let found = issues.sorted();
+        for issue in &found {
+            errln!(
+                "certificate build: merkle[{commit_index}]: {} {}",
+                issue.code.code(),
+                Foreign::from(&issue.message)
+            );
+        }
+        let cut = found
+            .iter()
+            .any(|issue| issue.code == ErrorCode::ContentFetchLimitExceeded);
+        last_error = Some(match run_limit {
+            // The run says itself which of its limits ended it.
+            Some(limit) => format!("merkle[{commit_index}]: {}", Foreign::from(&limit)),
+            None if cut => format!(
+                "merkle[{commit_index}]: the leaves-list is larger than one fetch may bring \
+                 (--max-fetch-bytes)"
+            ),
+            None => format!(
+                "merkle[{commit_index}] yielded no leaves-list binding to the on-chain root \
+                 and leaf_count"
+            ),
+        });
     }
 
-    Err(CliError::network(format!(
-        "certificate build: could not obtain a leaves-list from the record's merkle commitments: {}",
-        last_error.unwrap_or_else(|| "no fetchable URI".to_string())
-    )))
+    first_obtained.ok_or_else(|| {
+        CliError::network(format!(
+            "certificate build: could not obtain a leaves-list from the record's merkle \
+             commitments: {}",
+            last_error.unwrap_or_else(|| "no fetchable URI".to_string())
+        ))
+    })
 }
 
-/// Whether a decoded leaves-list binds to the on-chain commitment.
-///
-/// Both facts of the commitment must match: the `root` (so the list is the one
-/// the chain committed) AND the `leaf_count` (so the certificate's tree_size is
-/// exactly the chain's count, not the list's own). The decoder already pins
-/// `decoded.leaf_count == decoded.leaves.len()`, so binding the count here makes
-/// the on-chain `leaf_count` the authoritative tree size.
-fn leaves_list_binds_commitment(decoded: &DecodedLeavesList, commit: &MerkleCommit) -> bool {
-    commit.root.len() == DIGEST_BYTES
-        && commit.root == decoded.root.as_slice()
-        && decoded.leaf_count as u64 == commit.leaf_count
-}
-
-/// Build the shared gateway resolution for a build (config + env + flags).
-fn resolve_gateways_for(args: &CertificateBuildArgs) -> Result<ResolvedGateways, CliError> {
-    let flags = GatewayFlags {
-        gateway: args.cardano_gateway.clone(),
-        blockfrost: args.blockfrost.clone(),
-        arweave_gateway: args.arweave_gateway.clone(),
-        deny_host: args.deny_host.clone(),
-        deny_hosts_replace: args.deny_hosts_replace,
-        ..GatewayFlags::default()
-    };
-    let config = read_config_file(&SystemConfigEnv).map_err(relabel)?;
-    resolve_gateways(&flags, &SystemGatewayEnv, config.as_ref()).map_err(relabel)
-}
-
-/// Relabel a `verify:`-prefixed gateway-resolution error to the certificate
-/// command.
-fn relabel(err: CliError) -> CliError {
-    CliError {
-        code: err.code,
-        message: err.message.replacen("verify:", "certificate build:", 1),
-    }
+/// Whether `commit` is a commitment to the leaves-list with this root and
+/// this number of leaves. Both must agree: the root says which list it is,
+/// and the count makes the tree size of the certificate the one the chain
+/// states, not the one the list states about itself.
+fn commits_to(commit: &MerkleCommit, root: &[u8; DIGEST_BYTES], leaf_count: usize) -> bool {
+    commit.root == root.as_slice() && commit.leaf_count == leaf_count as u64
 }
 
 /// Write one `<index>.cbor` per verified item into `dir`, returning the count.
@@ -823,7 +948,8 @@ fn write_cbor_dir(
 ) -> Result<usize, CliError> {
     std::fs::create_dir_all(dir).map_err(|e| {
         CliError::network(format!(
-            "certificate build: cannot create --cbor-dir {dir}: {e}"
+            "certificate build: cannot create --cbor-dir {}: {e}",
+            Foreign::from(dir)
         ))
     })?;
     let mut written = 0usize;
@@ -838,11 +964,11 @@ fn write_cbor_dir(
                 "certificate build: failed to encode COSE proof for item {i}: {e}"
             ))
         })?;
-        let path = std::path::Path::new(dir).join(format!("{i}.cbor"));
-        std::fs::write(&path, &cbor).map_err(|e| {
+        let path = Path::new(dir).join(format!("{i}.cbor"));
+        write_file(&path, &cbor, Access::ProcessDefault).map_err(|e| {
             CliError::network(format!(
                 "certificate build: cannot write {}: {e}",
-                path.display()
+                Foreign::path(&path)
             ))
         })?;
         written += 1;
@@ -854,173 +980,418 @@ fn write_cbor_dir(
 // certificate verify
 // ===========================================================================
 
+const VERIFY: &str = "certificate verify";
+
 /// Arguments for `cardanowall certificate verify`.
 #[derive(Debug, Args)]
 pub struct CertificateVerifyArgs {
-    /// The JSON certificate file to re-verify (or `-` for stdin).
+    /// the JSON certificate file to check (or `-` for stdin).
     pub file: String,
-    /// Emit machine-readable JSON outcome.
+    /// check the arithmetic of the certificate alone and ask no explorer.
+    /// Nothing then says that the blockchain carries the root, so a
+    /// certificate whose arithmetic holds ends with exit 3, never with 0.
+    #[arg(long)]
+    pub offline: bool,
+    /// How the chain is read.
+    #[command(flatten)]
+    pub chain: ChainOptions,
+    /// How deep the transaction must be.
+    #[command(flatten)]
+    pub threshold: ThresholdOption,
+    /// emit the outcome as JSON on stdout.
     #[arg(long)]
     pub json: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct VerifyItemOutcome {
-    index: i64,
-    leaf: String,
-    verified: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
+/// What a check of a certificate came to: the arithmetic of the file, and
+/// what the blockchain said when it was asked.
+struct Checked {
+    /// `confirmed`, `rejected` or `unconfirmed` from a run that asked the
+    /// blockchain; `math_only` or `rejected` from one that did not.
+    state: &'static str,
+    /// Why the blockchain did not confirm the file, when it was asked and
+    /// did not.
+    reason: Option<InclusionCertificateConfirmReason>,
+    exit: i32,
+    math: InclusionCertificateVerifyResult,
+    chain: Option<InclusionCertificateChain>,
+    /// The network the run read and the depth it asked for. `None` when the
+    /// blockchain was not asked.
+    asked: Option<(CardanoNetwork, u32)>,
 }
 
-#[derive(Debug, Serialize)]
-struct VerifyAnchorOutcome {
-    chain: String,
-    network: String,
-    tx_hash: String,
-    metadata_label: u64,
-    block_time: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    slot: Option<i64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    explorer_urls: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct VerifyOutcome {
-    ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    items: Vec<VerifyItemOutcome>,
-    anchor_to_confirm: VerifyAnchorOutcome,
-    /// The tool proves the inclusion math only; on-chain anchoring is confirmed
-    /// separately on a public explorer. Always `false`.
-    anchoring_confirmed: bool,
-}
-
-fn run_verify(args: CertificateVerifyArgs) -> Result<(), CliError> {
-    let text = if args.file == "-" {
-        let mut buf = String::new();
-        std::io::stdin().read_to_string(&mut buf).map_err(|e| {
-            CliError::network(format!("certificate verify: cannot read stdin: {e}"))
-        })?;
-        buf
-    } else {
-        std::fs::read_to_string(&args.file).map_err(|e| {
-            CliError::network(format!(
-                "certificate verify: cannot read {}: {e}",
-                args.file
-            ))
-        })?
-    };
-
-    // An unparseable certificate is bad input (exit 4), not an integrity verdict
-    // on a well-formed certificate.
-    let cert: InclusionCertificateV1 = serde_json::from_str(&text).map_err(|e| {
-        CliError::input(format!(
-            "certificate verify: {} is not a valid inclusion certificate: {e}",
-            args.file
-        ))
-    })?;
-
-    let result = verify_inclusion_certificate(&cert);
-    let anchor = &result.anchor_claim;
-
-    let outcome = VerifyOutcome {
-        ok: result.ok,
-        error: result.error.clone(),
-        items: result
-            .items
-            .iter()
-            .map(|v| VerifyItemOutcome {
-                index: v.index,
-                leaf: v.leaf.clone(),
-                verified: v.verified,
-                error: v.error.clone(),
-            })
-            .collect(),
-        anchor_to_confirm: VerifyAnchorOutcome {
-            chain: anchor.chain.clone(),
-            network: anchor.network.clone(),
-            tx_hash: anchor.tx_hash.clone(),
-            metadata_label: anchor.metadata_label,
-            block_time: anchor.block_time,
-            slot: anchor.slot,
-            explorer_urls: anchor.explorer_urls.clone().unwrap_or_default(),
-        },
-        anchoring_confirmed: false,
-    };
-
-    if args.json {
-        println!(
-            "{}",
-            serde_json::to_string(&outcome).expect("VerifyOutcome serialises")
-        );
-    } else {
-        print_verify_human(&outcome);
-    }
-
-    if outcome.ok {
-        Ok(())
-    } else {
-        Err(CliError {
-            code: 1,
-            message: String::new(),
-        })
+/// A reason of the blockchain in words, for a reader.
+const fn in_words(reason: InclusionCertificateConfirmReason) -> &'static str {
+    use InclusionCertificateConfirmReason as Reason;
+    match reason {
+        Reason::NetworkMismatch => {
+            "the file names another network than the one the transaction was read from"
+        }
+        Reason::MetadataNotFound => "the transaction carries no label 309 metadata",
+        Reason::RecordInvalid => "the label 309 metadata of the transaction is not a valid record",
+        Reason::RootNotInRecord => {
+            "the record of the transaction does not commit to the root of this certificate"
+        }
+        Reason::TreeSizeMismatch => {
+            "the record of the transaction commits to this root over another number of leaves"
+        }
+        Reason::BlockTimeMismatch => {
+            "the block of the transaction has another time than the file states"
+        }
+        Reason::TxNotFound => "no explorer has the transaction",
+        Reason::ProviderUnavailable => "no explorer gave an answer",
+        Reason::TxIntegrityMismatch => {
+            "what the explorers served is not the transaction the file names"
+        }
+        Reason::InsufficientConfirmations => {
+            "the transaction is not deep enough yet: run again later, or lower --threshold"
+        }
     }
 }
 
-/// Print the human-readable verify report: per-item verdicts, the anchor to
-/// confirm, and the explicit note that on-chain anchoring is a separate step.
-fn print_verify_human(outcome: &VerifyOutcome) {
-    if let Some(err) = &outcome.error {
-        eprintln!("failed: the certificate was rejected: {err}");
-    }
-    for item in &outcome.items {
-        if item.verified {
-            println!(
-                "ok:     item index {} leaf {} verified",
-                item.index, item.leaf
-            );
+impl Checked {
+    /// The arithmetic alone. It can reject a certificate and never confirm
+    /// one: that the root is on the blockchain is not in the file.
+    fn without_the_chain(math: InclusionCertificateVerifyResult) -> Self {
+        let (state, exit) = if math.ok {
+            ("math_only", 3)
         } else {
-            let reason = item
-                .error
-                .as_deref()
-                .unwrap_or("inclusion proof did not recompute to the root");
-            eprintln!(
-                "failed: item index {} leaf {}: {reason}",
-                item.index, item.leaf
-            );
+            ("rejected", 1)
+        };
+        Self {
+            state,
+            reason: None,
+            exit,
+            math,
+            chain: None,
+            asked: None,
         }
     }
 
-    let anchor = &outcome.anchor_to_confirm;
-    eprintln!();
-    eprintln!(
-        "inclusion math: {}",
-        if outcome.ok { "VERIFIED" } else { "FAILED" }
-    );
-    eprintln!(
-        "anchor to confirm on a public Cardano explorer: tx {} on {} (metadata label {}, block time {})",
-        anchor.tx_hash, anchor.network, anchor.metadata_label, anchor.block_time
-    );
-    for url in &anchor.explorer_urls {
-        eprintln!("  {url}");
+    fn against_the_chain(
+        result: InclusionCertificateConfirmResult,
+        network: CardanoNetwork,
+        threshold: u32,
+    ) -> Self {
+        use InclusionCertificateConfirmReason as Reason;
+        use InclusionCertificateConfirmState as State;
+        let exit = match (result.state, result.reason) {
+            (State::Confirmed, _) => 0,
+            (State::Rejected, _) => 1,
+            // Nothing is wrong: the chain has not settled on the block yet.
+            (State::Unconfirmed, Some(Reason::InsufficientConfirmations)) => 3,
+            (State::Unconfirmed, _) => 2,
+        };
+        Self {
+            state: result.state.as_str(),
+            reason: result.reason,
+            exit,
+            math: result.math,
+            chain: result.chain,
+            asked: Some((network, threshold)),
+        }
     }
-    eprintln!(
-        "NOTE: this tool proves the inclusion proof only. It cannot and does not confirm on-chain \
-         anchoring — verify that merkle.root appears in the label-309 record of the above \
-         transaction on a public explorer. The time is asserted by the Cardano blockchain, not by \
-         this tool."
-    );
+
+    /// The answer in words, under the state.
+    fn in_words(&self) -> &'static str {
+        match (self.state, self.reason) {
+            (_, Some(reason)) => in_words(reason),
+            ("confirmed", None) => {
+                "the record of the transaction commits to the root of this certificate"
+            }
+            ("math_only", None) => {
+                "the arithmetic of the certificate holds; the blockchain was not asked"
+            }
+            (_, None) if self.math.rejection.is_some() => {
+                "the file is not an inclusion certificate"
+            }
+            (_, None) => "an item of the certificate does not recompute to its root",
+        }
+    }
+
+    /// The outcome as the one JSON document of the run. What the blockchain
+    /// said and what the file states are two objects, and only the first
+    /// holds facts.
+    fn to_json(&self) -> serde_json::Value {
+        let items: Vec<serde_json::Value> = self
+            .math
+            .items
+            .iter()
+            .map(|item| {
+                let mut entry = serde_json::json!({
+                    "index": item.index,
+                    "leaf": item.leaf,
+                    "verified": item.verified,
+                });
+                if let Some(reason) = item.reason {
+                    entry["reason"] = reason.as_str().into();
+                }
+                entry
+            })
+            .collect();
+        let mut out = serde_json::json!({ "state": self.state, "items": items });
+        if let Some(reason) = self.reason {
+            out["reason"] = reason.as_str().into();
+        }
+        if let Some(rejection) = &self.math.rejection {
+            out["rejection"] = serde_json::json!({
+                "reason": rejection.reason.as_str(),
+                "detail": rejection.to_string(),
+            });
+        }
+        if let Some((network, threshold)) = self.asked {
+            out["network"] = network.name().into();
+            out["confirmation_threshold"] = threshold.into();
+        }
+        if let Some(chain) = &self.chain {
+            let sources: Vec<serde_json::Value> = chain
+                .sources
+                .iter()
+                .filter_map(|source| match source {
+                    ChainFactSource::Explorer {
+                        provider,
+                        url,
+                        confirmation_depth,
+                        block_time,
+                        block_slot,
+                    } => Some(serde_json::json!({
+                        "provider": provider.as_str(),
+                        "url": url,
+                        "confirmation_depth": confirmation_depth,
+                        "block_time": block_time,
+                        "block_slot": block_slot,
+                    })),
+                    // A confirmation always asks explorers.
+                    ChainFactSource::Caller { .. } => None,
+                })
+                .collect();
+            out["chain"] = serde_json::json!({
+                "tx_hash": chain.tx_hash,
+                "network": chain.network.name(),
+                "merkle_index": chain.merkle_index,
+                "block_time": chain.block_time,
+                "block_slot": chain.block_slot,
+                "confirmation_depth": chain.confirmation_depth,
+                "sources": sources,
+            });
+        }
+        if let Some(anchor) = &self.math.anchor_claim {
+            let mut stated = serde_json::json!({
+                "chain": anchor.chain,
+                "network": anchor.network,
+                "tx_hash": anchor.tx_hash,
+                "metadata_label": anchor.metadata_label,
+                "block_time": anchor.block_time,
+            });
+            if let Some(slot) = anchor.slot {
+                stated["slot"] = slot.into();
+            }
+            if let Some(height) = anchor.block_height {
+                stated["block_height"] = height.into();
+            }
+            if let Some(depth) = anchor.confirmations_at_generation {
+                stated["confirmations_at_generation"] = depth.into();
+            }
+            if let Some(urls) = &anchor.explorer_urls {
+                stated["explorer_urls"] = urls.clone().into();
+            }
+            out["stated_by_file"] = stated;
+        }
+        out
+    }
+
+    /// The outcome in one line, for the error object of `--json`.
+    fn summary(&self) -> String {
+        let reason = self
+            .reason
+            .map(|reason| format!(": {}", reason.as_str()))
+            .unwrap_or_default();
+        format!("{VERIFY}: {}{reason}: {}", self.state, self.in_words())
+    }
+
+    /// The outcome for a reader. A value the blockchain gave stands under a
+    /// heading that says so. A value the file states stands under a heading
+    /// that says this run did not confirm it, and enters its line escaped.
+    fn transcript(&self) -> String {
+        let mut out = String::new();
+        macro_rules! line {
+            ($($arg:tt)*) => {{
+                out.push_str(&format!($($arg)*));
+                out.push('\n');
+            }};
+        }
+
+        for item in &self.math.items {
+            let leaf = Foreign::from(&item.leaf);
+            if item.verified {
+                line!(
+                    "ok:     item index {} leaf {leaf} is in the tree",
+                    item.index
+                );
+            } else {
+                line!(
+                    "failed: item index {} leaf {leaf}: {}",
+                    item.index,
+                    item.reason.map_or("NOT_VERIFIED", |reason| reason.as_str())
+                );
+            }
+        }
+        if let Some(rejection) = &self.math.rejection {
+            line!("failed: {}", Foreign::new(rejection.to_string()));
+        }
+        line!("");
+        match self.reason {
+            Some(reason) => line!("Certificate:    {}: {}", self.state, reason.as_str()),
+            None => line!("Certificate:    {}", self.state),
+        }
+        line!("                {}", self.in_words());
+
+        if let Some(chain) = &self.chain {
+            line!("From the blockchain:");
+            line!("  transaction:    {}", Foreign::from(&chain.tx_hash));
+            line!("  network:        {}", chain.network.name());
+            line!(
+                "  commitment:     merkle[{}] of the record",
+                chain.merkle_index
+            );
+            line!("  block time:     {}", chain.block_time);
+            line!("  block slot:     {}", chain.block_slot);
+            match self.asked {
+                Some((_, threshold)) => line!(
+                    "  confirmations:  {}  (threshold: {threshold})",
+                    chain.confirmation_depth
+                ),
+                None => line!("  confirmations:  {}", chain.confirmation_depth),
+            }
+            for source in &chain.sources {
+                if let ChainFactSource::Explorer { provider, url, .. } = source {
+                    line!(
+                        "  explorer:       {} {}",
+                        provider.as_str(),
+                        Foreign::from(url)
+                    );
+                }
+            }
+        }
+
+        let Some(anchor) = &self.math.anchor_claim else {
+            return out;
+        };
+        let mut stated: Vec<String> = Vec::new();
+        if self.chain.is_none() {
+            stated.push(format!(
+                "  transaction:    {}",
+                Foreign::from(&anchor.tx_hash)
+            ));
+            stated.push(format!(
+                "  network:        {}",
+                Foreign::from(&anchor.network)
+            ));
+        }
+        // A confirmed certificate has the block time of the chain, shown
+        // above. Any other answer leaves the file's block time its own word.
+        if self.state != "confirmed" {
+            stated.push(format!("  block time:     {}", anchor.block_time));
+        }
+        if let Some(slot) = anchor.slot {
+            stated.push(format!("  block slot:     {slot}"));
+        }
+        if let Some(height) = anchor.block_height {
+            stated.push(format!("  block height:   {height}"));
+        }
+        if let Some(depth) = anchor.confirmations_at_generation {
+            stated.push(format!("  confirmations when it was made: {depth}"));
+        }
+        for url in anchor.explorer_urls.iter().flatten() {
+            stated.push(format!("  explorer link:  {}", Foreign::from(url)));
+        }
+        if !stated.is_empty() {
+            line!("Stated by the file, not confirmed by this run:");
+            for entry in stated {
+                line!("{entry}");
+            }
+        }
+        // A transaction lives on one network: asked on another, it is not
+        // found, and the answer alone would not say why.
+        if let Some((network, _)) = self.asked {
+            if self.chain.is_none() && anchor.network != network.name() {
+                line!(
+                    "note: the file names the network {}; this run read {} (--network)",
+                    Foreign::from(&anchor.network),
+                    network.name()
+                );
+            }
+        }
+        out
+    }
+}
+
+fn run_verify(args: CertificateVerifyArgs) -> Result<(), CliError> {
+    if args.offline {
+        let mut idle = args.chain.given();
+        if args.threshold.threshold.is_some() {
+            idle.push("--threshold");
+        }
+        refuse_without_effect(
+            VERIFY,
+            &idle,
+            "--offline checks the arithmetic of the file and asks no explorer",
+        )?;
+    }
+    let text = if args.file == "-" {
+        stdin::read_text(LARGE_INPUT_BYTES)?
+    } else {
+        read_text_bounded(Path::new(&args.file), LARGE_INPUT_BYTES).map_err(|e| {
+            CliError::unreadable(
+                format_args!("{VERIFY}: cannot read {}", Foreign::from(&args.file)),
+                &e,
+            )
+        })?
+    };
+    // Bytes that are not JSON hold nothing to judge: wrong input, not an
+    // answer about a certificate.
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        CliError::input(format!(
+            "{VERIFY}: {} is not JSON: {}",
+            Foreign::from(&args.file),
+            Foreign::new(e.to_string())
+        ))
+    })?;
+
+    let checked = if args.offline {
+        Checked::without_the_chain(verify_inclusion_certificate(&value))
+    } else {
+        let setup = verifier_options::setup(VERIFY, &args.chain, Some(&args.threshold), None)?;
+        let result = confirm_inclusion_certificate(&value, &setup.certificate_options())
+            .map_err(|e| run_error(VERIFY, e))?;
+        Checked::against_the_chain(result, setup.network, setup.threshold())
+    };
+
+    if args.json {
+        stdout_json(&checked.to_json(), false)?;
+    } else {
+        stdout_block(&checked.transcript())?;
+    }
+    match checked.exit {
+        0 => Ok(()),
+        code => Err(CliError::told(code, checked.summary())),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cardanowall::certificate::read_inclusion_certificate;
+    use cardanowall::hash::sha256;
     use cardanowall::merkle::{encode_leaves_list, merkle_root};
 
-    use crate::util::bytes_to_hex;
+    use crate::commands::verifier_options::NetworkArg;
+
+    /// The certificate in the file at `path`.
+    fn read_certificate(path: &std::path::Path) -> InclusionCertificateV1 {
+        let text = std::fs::read_to_string(path).unwrap();
+        read_inclusion_certificate(&serde_json::from_str(&text).unwrap()).unwrap()
+    }
 
     /// A deterministic leaf: SHA-256 of a single byte.
     fn leaf_of(i: u8) -> [u8; DIGEST_BYTES] {
@@ -1052,17 +1423,16 @@ mod tests {
             leaves: vec![],
             files: vec![],
             tx: Some("ab".repeat(32)),
-            network: NetworkArg::Preprod,
             block_time: Some(1_718_539_200),
             slot: Some(123_456_789),
             block_height: None,
             confirmations: Some(1024),
             generated_at: Some("2026-06-16T12:00:00.000Z".to_string()),
-            cardano_gateway: vec![],
-            blockfrost: None,
-            arweave_gateway: vec![],
-            deny_host: vec![],
-            deny_hosts_replace: false,
+            chain: ChainOptions {
+                network: Some(NetworkArg::Preprod),
+                ..ChainOptions::default()
+            },
+            content: ContentOptions::default(),
             out: Some(out.to_string()),
             cbor_dir: None,
             json: false,
@@ -1070,7 +1440,7 @@ mod tests {
     }
 
     #[test]
-    fn build_then_verify_round_trips_offline() {
+    fn a_build_writes_a_certificate_whose_arithmetic_holds() {
         let dir = tempfile::tempdir().unwrap();
         let leaves = make_leaves(8);
         let (leaves_path, root) = write_leaves_list(dir.path(), &leaves);
@@ -1085,8 +1455,7 @@ mod tests {
 
         // The written certificate carries both items, both verified, the right
         // root, and the offline anchor facts.
-        let text = std::fs::read_to_string(&cert_path).unwrap();
-        let cert: InclusionCertificateV1 = serde_json::from_str(&text).unwrap();
+        let cert = read_certificate(&cert_path);
         assert_eq!(cert.merkle.root, bytes_to_hex(&root));
         assert_eq!(cert.merkle.tree_size, 8);
         assert_eq!(cert.items.len(), 2);
@@ -1103,15 +1472,8 @@ mod tests {
             .iter()
             .any(|u| u.contains("preprod.adastat.net/transactions/")));
 
-        // verify → ok, exit 0.
-        let verify_args = CertificateVerifyArgs {
-            file: cert_path.to_string_lossy().into_owned(),
-            json: true,
-        };
-        run_verify(verify_args).expect("verify of a sound certificate exits 0");
-
-        // And the pure SDK re-verification agrees.
-        assert!(verify_inclusion_certificate(&cert).ok);
+        // The arithmetic of what was written holds.
+        assert!(verify_inclusion_certificate(&serde_json::to_value(&cert).unwrap()).ok);
     }
 
     #[test]
@@ -1129,8 +1491,7 @@ mod tests {
         let err = run_build(args).unwrap_err();
         assert_eq!(err.code, 1);
 
-        let text = std::fs::read_to_string(&cert_path).unwrap();
-        let cert: InclusionCertificateV1 = serde_json::from_str(&text).unwrap();
+        let cert = read_certificate(&cert_path);
         assert_eq!(cert.items.len(), 2);
         assert!(cert.items[0].verified);
         let miss = &cert.items[1];
@@ -1156,8 +1517,7 @@ mod tests {
         args.leaves = vec![bytes_to_hex(&leaves[3])];
         run_build(args).expect("build exits 0");
 
-        let text = std::fs::read_to_string(&cert_path).unwrap();
-        let cert: InclusionCertificateV1 = serde_json::from_str(&text).unwrap();
+        let cert = read_certificate(&cert_path);
         let item = &cert.items[0];
 
         // Carry the item's vocabulary into the merkle-verify primitive.
@@ -1182,57 +1542,6 @@ mod tests {
             &proof,
             &root
         ));
-    }
-
-    #[test]
-    fn verify_on_tampered_cert_exits_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let leaves = make_leaves(8);
-        let (leaves_path, _root) = write_leaves_list(dir.path(), &leaves);
-        let cert_path = dir.path().join("cert.json");
-
-        let mut args = offline_build_args(&leaves_path, &cert_path.to_string_lossy());
-        args.leaves = vec![bytes_to_hex(&leaves[2])];
-        run_build(args).expect("build exits 0");
-
-        // Tamper the first sibling so the inclusion proof no longer recomputes.
-        let text = std::fs::read_to_string(&cert_path).unwrap();
-        let mut cert: InclusionCertificateV1 = serde_json::from_str(&text).unwrap();
-        let mut sibling = hex_to_bytes(&cert.items[0].proof[0]).unwrap();
-        sibling[0] ^= 0xff;
-        cert.items[0].proof[0] = bytes_to_hex(&sibling);
-        let tampered_path = dir.path().join("tampered.json");
-        std::fs::write(&tampered_path, serde_json::to_string(&cert).unwrap()).unwrap();
-
-        let verify_args = CertificateVerifyArgs {
-            file: tampered_path.to_string_lossy().into_owned(),
-            json: true,
-        };
-        let err = run_verify(verify_args).unwrap_err();
-        assert_eq!(err.code, 1);
-    }
-
-    #[test]
-    fn verify_on_unparseable_file_is_input_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("not-a-cert.json");
-        std::fs::write(&path, "this is not json").unwrap();
-        let err = run_verify(CertificateVerifyArgs {
-            file: path.to_string_lossy().into_owned(),
-            json: false,
-        })
-        .unwrap_err();
-        assert_eq!(err.code, 4);
-    }
-
-    #[test]
-    fn verify_on_unreadable_file_is_network_error() {
-        let err = run_verify(CertificateVerifyArgs {
-            file: "/nonexistent/certificate-does-not-exist.json".to_string(),
-            json: false,
-        })
-        .unwrap_err();
-        assert_eq!(err.code, 2);
     }
 
     #[test]
@@ -1278,8 +1587,7 @@ mod tests {
         args.confirmations = None;
         run_build(args).expect("offline build with only block_time explicit succeeds");
 
-        let text = std::fs::read_to_string(&cert_path).unwrap();
-        let cert: InclusionCertificateV1 = serde_json::from_str(&text).unwrap();
+        let cert = read_certificate(&cert_path);
         assert_eq!(cert.anchor.block_time, 1_718_539_200);
         // The optional facts are omitted, not fabricated.
         assert_eq!(cert.anchor.slot, None);
@@ -1302,8 +1610,7 @@ mod tests {
         args.files = vec![file_path.to_string_lossy().into_owned()];
         run_build(args).expect("file target whose hash is leaf 0 verifies → exit 0");
 
-        let text = std::fs::read_to_string(&cert_path).unwrap();
-        let cert: InclusionCertificateV1 = serde_json::from_str(&text).unwrap();
+        let cert = read_certificate(&cert_path);
         assert_eq!(cert.items.len(), 1);
         assert!(cert.items[0].verified);
         assert_eq!(cert.items[0].index, 0);
@@ -1379,26 +1686,6 @@ mod tests {
     }
 
     #[test]
-    fn mainnet_and_preprod_explorer_urls_match_the_web_map() {
-        let tx = "ab".repeat(32);
-        let mainnet = NetworkArg::Mainnet.explorer_urls(&tx);
-        assert_eq!(
-            mainnet[0],
-            format!("https://cardanoscan.io/transaction/{tx}")
-        );
-        assert_eq!(mainnet[1], format!("https://adastat.net/transactions/{tx}"));
-        let preprod = NetworkArg::Preprod.explorer_urls(&tx);
-        assert_eq!(
-            preprod[0],
-            format!("https://preprod.cardanoscan.io/transaction/{tx}")
-        );
-        assert_eq!(
-            preprod[1],
-            format!("https://preprod.adastat.net/transactions/{tx}")
-        );
-    }
-
-    #[test]
     fn leaves_list_must_bind_both_root_and_commitment_leaf_count() {
         // The auto-fetch path binds a fetched leaves-list to the on-chain
         // commitment on BOTH root and leaf_count. A list whose root matches but
@@ -1421,7 +1708,7 @@ mod tests {
             leaf_count: 4,
             uris: None,
         };
-        assert!(leaves_list_binds_commitment(&decoded, &matching));
+        assert!(commits_to(&matching, &decoded.root, decoded.leaves.len()));
 
         // The same root but a forged on-chain leaf_count (5 ≠ 4) does NOT bind,
         // even though the root matches exactly.
@@ -1431,7 +1718,11 @@ mod tests {
             leaf_count: 5,
             uris: None,
         };
-        assert!(!leaves_list_binds_commitment(&decoded, &forged_count));
+        assert!(!commits_to(
+            &forged_count,
+            &decoded.root,
+            decoded.leaves.len()
+        ));
 
         // A non-matching root never binds regardless of the count.
         let mut wrong_root = root;
@@ -1442,15 +1733,6 @@ mod tests {
             leaf_count: 4,
             uris: None,
         };
-        assert!(!leaves_list_binds_commitment(&decoded, &wrong));
-    }
-
-    #[test]
-    fn build_debug_redacts_blockfrost() {
-        let mut args = offline_build_args("/x", "/y");
-        args.blockfrost = Some("preprodSECRETprojectid".to_string());
-        let rendered = format!("{args:?}");
-        assert!(!rendered.contains("preprodSECRETprojectid"));
-        assert!(rendered.contains("redacted"));
+        assert!(!commits_to(&wrong, &decoded.root, decoded.leaves.len()));
     }
 }

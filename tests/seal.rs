@@ -8,15 +8,19 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 
+use cardanowall::client::DEFAULT_RESUMABLE_THRESHOLD_BYTES;
 use cardanowall::hash::sha256;
 use cardanowall::poe_standard::EncryptionEnvelope;
-use cardanowall::sealed_poe::{ecies_sealed_poe_unwrap, UnwrapKeys, UnwrapResult};
+use cardanowall::sealed_poe::{
+    ecies_sealed_poe_unwrap, RecipientKeyBundle, RecipientSecretKeys, UnwrapResult,
+};
 use cardanowall::seed_derive::{derive_mlkem768x25519_keypair, derive_x25519_keypair};
 
 use common::stub_gateway::{
-    captured_publish_record, cli, multipart_file_bytes, stub_ar_uri, stub_upload_uri,
-    PublishBehavior, StubConfig, StubGateway,
+    captured_publish_record, cli, multipart_file_bytes, stub_ar_uri, stub_upload_uri, Held,
+    PublishBehavior, StubConfig, StubGateway, STUB_SESSION,
 };
 
 /// Encode a raw public key as its age recipient string.
@@ -121,6 +125,32 @@ fn seal_uploads_ciphertext_not_plaintext_and_publishes_the_envelope() {
     assert_eq!(receipt["status"], "confirmed");
 }
 
+/// The outcome names what the publish cost: what storage was charged when
+/// the ciphertext arrived plus what the publish charged. The receipt keeps
+/// the quote that was consumed as the gateway gave it.
+#[test]
+fn seal_names_the_cost_of_the_publish_and_keeps_the_quote_in_the_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("draft.bin"), PLAINTEXT).unwrap();
+    // The quote is 1.50 in all: 0.20 for storage, 1.30 for the publish. The
+    // upload is charged 0.70.
+    let stub = StubGateway::start(StubConfig {
+        upload_charge_usd_micros: Some(700_000),
+        ..StubConfig::default()
+    });
+    let out = cli(&stub, dir.path())
+        .args(["seal", "--file", "draft.bin", "--to", &x25519_recipient(1)])
+        .args(["--max-usd", "2.20", "--receipt-out", "r.json", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(outcome["price_usd_micros"], "2000000");
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("r.json")).unwrap()).unwrap();
+    assert_eq!(receipt["quote"]["amount"], "1500000");
+}
+
 #[test]
 fn seal_multiple_files_publishes_one_record_with_one_item_per_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -191,13 +221,17 @@ fn seal_multiple_files_publishes_one_record_with_one_item_per_file() {
     }
 
     // ONE quote priced the whole shape: 2 items × 2 recipients = 4 slots, and
-    // the storage total is the sum of both ciphertexts.
+    // the size of each ciphertext, since storage is charged per file.
     let quotes = stub.requests_to("/poe/quote");
     assert_eq!(quotes.len(), 1, "one quote covers the whole multi-item run");
     assert_eq!(quotes[0].body_json()["recipient_count"], 4);
     assert_eq!(
         quotes[0].body_json()["file_bytes_total"].as_u64().unwrap(),
         (first.len() + 16 + second.len() + 16) as u64
+    );
+    assert_eq!(
+        quotes[0].body_json()["file_sizes"],
+        serde_json::json!([first.len() + 16, second.len() + 16])
     );
 
     // The receipt carries one entry per item plus the exact record bytes.
@@ -332,9 +366,14 @@ fn seal_to_self_hybrid_slot_really_decrypts() {
     // The uploaded ciphertext opens with the seed's own recipient bundle and
     // recovers the exact plaintext — the slot is genuinely addressed to self.
     let ciphertext = multipart_file_bytes(&stub.requests_to("/poe/uploads")[0]);
-    let identity =
-        cardanowall_cli::inbox::identity::resolve_identity(Some(&seed_hex), None, "seal test")
-            .unwrap();
+    let seed: [u8; 32] = hex::decode(&seed_hex).unwrap().try_into().unwrap();
+    let own_keys = RecipientKeyBundle {
+        x25519_private_keys: vec![derive_x25519_keypair(&seed).unwrap().secret_key.to_vec()],
+        mlkem768x25519_secret_seeds: vec![derive_mlkem768x25519_keypair(&seed)
+            .unwrap()
+            .secret_seed
+            .to_vec()],
+    };
     let envelope =
         cardanowall_cli::inbox::envelope::envelope_from_item(&items[0]).expect("sealed item");
     let hashes: BTreeMap<String, Vec<u8>> = items[0].hashes.iter().cloned().collect();
@@ -342,7 +381,7 @@ fn seal_to_self_hybrid_slot_really_decrypts() {
         &envelope,
         &ciphertext,
         &hashes,
-        UnwrapKeys::Bundle(&identity.recipient_key_bundle()),
+        RecipientSecretKeys::Bundle(&own_keys),
         None,
     )
     .unwrap();
@@ -578,11 +617,13 @@ fn seal_sign_attaches_the_identity_signature_and_leaks_no_secrets() {
 }
 
 // ---------------------------------------------------------------------------
-// seal --resume: finishing a sealed publish that failed after paying uploads
+// The resume file: written before the first upload, continued with --resume
 // ---------------------------------------------------------------------------
 
-/// Every resume-state file in a directory (by the reserved extension).
-fn resume_state_files(dir: &Path) -> Vec<PathBuf> {
+const SECOND_PLAINTEXT: &[u8] = b"the second sealed payload";
+
+/// Every resume file in a directory, by the name `seal` gives its own.
+fn resume_files(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir)
         .unwrap()
         .filter_map(Result::ok)
@@ -590,14 +631,45 @@ fn resume_state_files(dir: &Path) -> Vec<PathBuf> {
         .filter(|path| {
             path.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|name| name.ends_with(".l309-seal-resume.json"))
+                .is_some_and(|name| name.ends_with(".l309-seal-resume.jsonl"))
         })
         .collect()
 }
 
+/// The one resume file a run left in a directory, as a name relative to it.
+fn the_resume_file(dir: &Path) -> String {
+    let files = resume_files(dir);
+    assert_eq!(files.len(), 1, "one resume file: {files:?}");
+    files[0].file_name().unwrap().to_str().unwrap().to_string()
+}
+
+/// The complete lines of a resume file, without their line breaks.
+fn resume_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .split_inclusive('\n')
+        .filter_map(|line| line.strip_suffix('\n'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The first line of a resume file: what the run was asked for.
+fn resume_header(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&resume_lines(path)[0]).unwrap()
+}
+
+/// The storage addresses a resume file has on record, in the order the
+/// uploads ended.
+fn recorded_uploads(path: &Path) -> Vec<String> {
+    resume_lines(path)[2..]
+        .iter()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .map(|line| line["uploaded"]["uri"].as_str().unwrap().to_string())
+        .collect()
+}
+
 /// The decoded record bytes of every `POST /poe/publish` the stub captured, in
-/// order. A reject-then-accept run has two (the rejected original + the accepted
-/// resume), so tests read the last.
+/// order.
 fn published_records(stub: &StubGateway) -> Vec<Vec<u8>> {
     stub.requests_to("/poe/publish")
         .iter()
@@ -614,545 +686,1224 @@ fn decode_record(bytes: &[u8]) -> cardanowall::poe_standard::PoeRecord {
     }
 }
 
-/// Read a resume-state file to a JSON value.
-fn read_state(path: &Path) -> serde_json::Value {
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+/// Where each item of a record is stored.
+fn record_uris(record: &cardanowall::poe_standard::PoeRecord) -> Vec<String> {
+    record
+        .items
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|item| item.uris.as_ref().unwrap()[0].clone())
+        .collect()
 }
 
-/// Rewrite a resume-state file from a mutated JSON value (simulating a tamper).
-fn write_state(path: &Path, state: &serde_json::Value) {
-    std::fs::write(path, serde_json::to_string_pretty(state).unwrap()).unwrap();
+/// A stub that takes the `nth` request to a path and never answers it.
+fn stub_holding(path_suffix: &'static str, nth: usize, config: StubConfig) -> StubGateway {
+    StubGateway::start(StubConfig {
+        held: Some(Held { path_suffix, nth }),
+        ..config
+    })
 }
 
+/// Start a run and leave it waiting for the answer the stub holds back.
+fn run_until_held(stub: &StubGateway, command: &mut Command) -> Child {
+    let held = stub.held().expect("the stub holds a request");
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    stub.wait_for_requests(held.path_suffix, held.nth);
+    child
+}
+
+/// A run that dies between two steps: it is killed while it waits for the
+/// answer the stub holds back.
+fn kill_when_held(stub: &StubGateway, command: &mut Command) {
+    let mut child = run_until_held(stub, command);
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+fn x25519_recipient(seed_byte: u8) -> String {
+    age_recipient(
+        "age",
+        &derive_x25519_keypair(&[seed_byte; 32]).unwrap().public_key,
+    )
+}
+
+fn two_files(dir: &Path) {
+    std::fs::write(dir.join("a.bin"), PLAINTEXT).unwrap();
+    std::fs::write(dir.join("b.bin"), SECOND_PLAINTEXT).unwrap();
+}
+
+fn stderr_of(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The file is there before the first upload, and each upload is on record
+/// before the next one starts. A run that is killed between two uploads is
+/// continued from it: the item that was stored is not sent again, the other
+/// one is, and one record is published.
 #[test]
-fn seal_recipient_failure_writes_a_secret_free_resume_state_and_names_the_command() {
+fn a_seal_killed_between_two_uploads_is_continued_without_storing_an_item_twice() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("note.bin"), PLAINTEXT).unwrap();
-    // --to-self exercises a seed WITHOUT signing: the seed derives the self slot
-    // but is never persisted, so the file must not carry the seed hex.
-    let seed_hex = "5e".repeat(32);
+    two_files(dir.path());
+    let stub = stub_holding("/poe/uploads", 2, StubConfig::default());
+    kill_when_held(
+        &stub,
+        cli(&stub, dir.path())
+            .args(["seal", "--file", "a.bin", "--file", "b.bin"])
+            .args(["--to", &x25519_recipient(9)]),
+    );
 
+    let name = the_resume_file(dir.path());
+    let path = dir.path().join(&name);
+    let header = resume_header(&path);
+    assert_eq!(header["format"], "label-309-seal-resume");
+    assert_eq!(header["version"], 2);
+    assert_eq!(header["files"], serde_json::json!(["a.bin", "b.bin"]));
+    assert_eq!(header["hash_algs"], serde_json::json!(["sha2-256"]));
+    assert_eq!(header["to_self"], false);
+    assert_eq!(header["gateway_base_url"], stub.base_url());
+    // The second line is the sealed content as the SDK reads it back, and
+    // the file carries the name of that content.
+    let prepared = cardanowall::client::PreparedSeal::from_json(&resume_lines(&path)[1]).unwrap();
+    assert_eq!(
+        name,
+        format!(
+            "{}.l309-seal-resume.jsonl",
+            &prepared.prepared_sha256()[..16]
+        )
+    );
+    assert_eq!(recorded_uploads(&path), [stub_upload_uri(1)]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the file is the owner's alone");
+    }
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains("stub-test-key"));
+
+    let resumed = cli(&stub, dir.path())
+        .args(["seal", "--resume", &name, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr_of(&resumed));
+    // a.bin, the upload the kill cut off, and b.bin once more: the very
+    // ciphertext the first run sealed.
+    let uploads = stub.requests_to("/poe/uploads");
+    assert_eq!(uploads.len(), 3);
+    assert_eq!(
+        multipart_file_bytes(&uploads[2]),
+        prepared.items()[1].ciphertext()
+    );
+    let records = published_records(&stub);
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        record_uris(&decode_record(&records[0])),
+        [stub_upload_uri(1), stub_upload_uri(3)]
+    );
+    assert!(!path.exists(), "a published seal leaves no resume file");
+}
+
+/// A passphrase is passed on as it was given. The standard holds its limit
+/// against the text before normalization, so nothing is taken off first: a
+/// passphrase the CLI accepted and another implementation refuses could not
+/// be opened there.
+#[test]
+fn a_passphrase_is_held_against_its_limit_as_it_was_given() {
+    let dir = tempfile::tempdir().unwrap();
+    two_files(dir.path());
+    let stub = StubGateway::start(StubConfig::default());
+    // 4096 bytes are the most a passphrase may hold. The line break is one
+    // more.
+    std::fs::write(
+        dir.path().join("passphrase.txt"),
+        format!("{}\n", "x".repeat(4096)),
+    )
+    .unwrap();
+
+    let out = cli(&stub, dir.path())
+        .args(["seal", "--file", "a.bin", "--quote"])
+        .args(["--passphrase-file", "passphrase.txt"])
+        .output()
+        .unwrap();
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(4), "{stderr}");
+    assert!(stderr.contains("PASSPHRASE_INPUT_TOO_LONG"), "{stderr}");
+    assert!(stub.requests().is_empty(), "nothing was asked");
+}
+
+/// A passphrase seal is continued like any other, and without its
+/// passphrase: the sealed content holds none, and the record needs none.
+#[test]
+fn a_passphrase_seal_is_continued_without_its_passphrase() {
+    let passphrase = "correct horse battery staple";
+    let dir = tempfile::tempdir().unwrap();
+    two_files(dir.path());
+    let stub = stub_holding("/poe/uploads", 2, StubConfig::default());
+    kill_when_held(
+        &stub,
+        cli(&stub, dir.path())
+            .args(["seal", "--file", "a.bin", "--file", "b.bin"])
+            .env("CARDANOWALL_PASSPHRASE", passphrase),
+    );
+
+    let name = the_resume_file(dir.path());
+    let path = dir.path().join(&name);
+    assert!(!std::fs::read_to_string(&path).unwrap().contains(passphrase));
+    assert_eq!(recorded_uploads(&path), [stub_upload_uri(1)]);
+
+    let resumed = cli(&stub, dir.path())
+        .args(["seal", "--resume", &name, "--receipt-out", "receipt.json"])
+        .output()
+        .unwrap();
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr_of(&resumed));
+    assert_eq!(stub.requests_to("/poe/uploads").len(), 3);
+    let records = published_records(&stub);
+    assert_eq!(records.len(), 1);
+    let record = decode_record(&records[0]);
+    assert_eq!(
+        record_uris(&record),
+        [stub_upload_uri(1), stub_upload_uri(3)]
+    );
+    for item in record.items.as_ref().unwrap() {
+        let Some(EncryptionEnvelope::Scheme1(envelope)) = &item.enc else {
+            panic!("a sealed item carries an envelope");
+        };
+        assert!(envelope.passphrase.is_some() && envelope.slots.is_none());
+    }
+    // The receipt of the continued run names the work factors of the seal.
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("receipt.json")).unwrap()).unwrap();
+    assert_eq!(receipt["sealed"]["kem"], "passphrase");
+    assert_eq!(
+        receipt["passphrase_kdf"],
+        serde_json::json!({"m": 65536, "t": 3, "p": 4})
+    );
+    assert!(!path.exists());
+}
+
+/// A run killed after its last upload has every address on record: the
+/// continued run stores nothing and sends the record the first run sent.
+#[test]
+fn a_seal_killed_after_its_last_upload_only_publishes_when_continued() {
+    let dir = tempfile::tempdir().unwrap();
+    two_files(dir.path());
+    let stub = stub_holding("/poe/publish", 1, StubConfig::default());
+    kill_when_held(
+        &stub,
+        cli(&stub, dir.path())
+            .args(["seal", "--file", "a.bin", "--file", "b.bin", "--to-self"])
+            .env("CARDANOWALL_SEED", "5e".repeat(32)),
+    );
+
+    let name = the_resume_file(dir.path());
+    let path = dir.path().join(&name);
+    assert_eq!(
+        recorded_uploads(&path),
+        [stub_upload_uri(1), stub_upload_uri(2)]
+    );
+    // A seed that only opens the self slot is not kept, and not asked for.
+    assert!(!std::fs::read_to_string(&path)
+        .unwrap()
+        .contains(&"5e".repeat(32)));
+
+    let resumed = cli(&stub, dir.path())
+        .args(["seal", "--resume", &name])
+        .output()
+        .unwrap();
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr_of(&resumed));
+    assert_eq!(
+        stub.requests_to("/poe/uploads").len(),
+        2,
+        "nothing stored again"
+    );
+    let sent = published_records(&stub);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1], sent[0], "the same record as the first run sent");
+    assert!(!path.exists());
+}
+
+/// A publish request without an answer may have reached the gateway. The
+/// sealed content, the storage addresses, the supersedes link and the seed
+/// give the same record again, signature included, so the gateway recognises
+/// it: nothing is stored or charged twice, and the outcome says so.
+#[test]
+fn an_unanswered_publish_is_repeated_with_the_very_same_record() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("draft.bin"), PLAINTEXT).unwrap();
+    let seed_hex = "7a".repeat(32);
+    let superseded = "c4".repeat(32);
     let stub = StubGateway::start(StubConfig {
-        publish: PublishBehavior::Reject,
+        publish: PublishBehavior::UnansweredFirstThenReplay,
         ..StubConfig::default()
     });
-    let out = cli(&stub, dir.path())
-        .args([
-            "seal",
-            "--file",
-            "note.bin",
-            "--to-self",
-            "--resume-state",
-            "resume.json",
-        ])
+    let first = cli(&stub, dir.path())
+        .args(["seal", "--file", "draft.bin", "--to", &x25519_recipient(5)])
+        .args(["--sign", "--supersedes", &superseded])
+        .args(["--resume-state", "state.jsonl"])
         .env("CARDANOWALL_SEED", &seed_hex)
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(first.status.code(), Some(2));
+    let stderr = stderr_of(&first);
+    assert!(
+        stderr.contains("cardanowall seal --resume state.jsonl"),
+        "the error names the command that continues: {stderr}"
+    );
+    // Another account would pay for the record a second time.
+    assert!(stderr.contains("of the account that sent it"), "{stderr}");
 
-    // The single item uploaded before the publish was rejected, so the paid
-    // upload is in the state file.
+    let resumed = cli(&stub, dir.path())
+        .args(["seal", "--resume", "state.jsonl", "--json"])
+        .env("CARDANOWALL_SEED", &seed_hex)
+        .output()
+        .unwrap();
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr_of(&resumed));
     assert_eq!(stub.requests_to("/poe/uploads").len(), 1);
-    let state_path = dir.path().join("resume.json");
-    let text = std::fs::read_to_string(&state_path).expect("resume-state file written");
-    let state: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(state["version"], 1);
-    assert_eq!(state["format"], "label-309-seal-resume");
-    let uploads = state["uploads"].as_array().unwrap();
-    assert_eq!(uploads.len(), 1, "the completed upload is recorded");
-    assert_eq!(uploads[0]["uri"].as_str().unwrap(), stub_upload_uri(1));
-    assert_eq!(state["to_self"], true);
-    assert_eq!(state["signed"], false);
-
-    // ZERO secrets: neither the seed nor the API key may appear anywhere in the
-    // state file.
-    assert!(
-        !text.contains(&seed_hex),
-        "the seed leaked into the state file"
+    let sent = published_records(&stub);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1], sent[0], "both requests carry the same bytes");
+    let record = decode_record(&sent[1]);
+    assert!(record.sigs.is_some(), "the record is signed");
+    assert_eq!(
+        record.supersedes.as_deref(),
+        Some(hex::decode(&superseded).unwrap().as_slice())
     );
-    assert!(
-        !text.contains("stub-test-key"),
-        "the API key leaked into the state file"
-    );
-
-    // stderr names the exact resume command.
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("cardanowall seal --resume resume.json"),
-        "stderr must name the resume command: {stderr}"
-    );
+    let outcome: serde_json::Value = serde_json::from_slice(&resumed.stdout).unwrap();
+    assert_eq!(outcome["replayed"], true);
+    assert!(!dir.path().join("state.jsonl").exists());
 }
 
+/// A continued publish keeps its signer. The seed is never in the file, so
+/// it is given again, and a seed that owns another key is refused before
+/// anything is sent. The summary says what the run is about to do.
 #[test]
-fn seal_resume_reuses_paid_uploads_and_publishes_a_byte_identical_record() {
+fn a_continued_publish_keeps_its_signer() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("draft.bin"), PLAINTEXT).unwrap();
-    let recipient = age_recipient(
-        "age",
-        &derive_x25519_keypair(&[9u8; 32]).unwrap().public_key,
-    );
-
-    // One gateway serves both attempts: it rejects the first publish (the failed
-    // run) and accepts the second (the resume). The resume MUST target the same
-    // gateway the state was created against — the security model requires it.
+    std::fs::write(dir.path().join("x.bin"), PLAINTEXT).unwrap();
+    let seed_hex = "7a".repeat(32);
+    let signer_hex = {
+        use cardanowall::client::Signer as _;
+        let seed: [u8; 32] = hex::decode(&seed_hex).unwrap().try_into().unwrap();
+        hex::encode(
+            cardanowall::seed_derive::signer_from_seed(&seed)
+                .unwrap()
+                .signer_pubkey(),
+        )
+    };
     let stub = StubGateway::start(StubConfig {
         publish: PublishBehavior::RejectFirstThenAccept,
         ..StubConfig::default()
     });
-
-    // Attempt 1: the upload succeeds, the publish is rejected → a resume-state
-    // file captures the prepared seal and the paid upload.
     let first = cli(&stub, dir.path())
-        .args([
-            "seal",
-            "--file",
-            "draft.bin",
-            "--to",
-            &recipient,
-            "--resume-state",
-            "state.json",
-        ])
+        .args(["seal", "--file", "x.bin", "--to", &x25519_recipient(8)])
+        .args(["--sign", "--resume-state", "state.jsonl"])
+        .env("CARDANOWALL_SEED", &seed_hex)
         .output()
         .unwrap();
     assert_eq!(first.status.code(), Some(1));
-    assert_eq!(stub.requests_to("/poe/uploads").len(), 1);
+    let path = dir.path().join("state.jsonl");
+    assert_eq!(resume_header(&path)["signer_ed25519"], signer_hex);
+    assert!(!std::fs::read_to_string(&path).unwrap().contains(&seed_hex));
 
-    // The exact record the resume must publish: the persisted prepared seal
-    // assembled over the persisted (already-paid) storage URI. Same prepared
-    // seal → same record, so this is the strongest possible cross-check.
-    let state = read_state(&dir.path().join("state.json"));
-    let prepared =
-        cardanowall::client::PreparedSeal::from_json(state["prepared_seal"].as_str().unwrap())
-            .unwrap();
-    let paid_uri = state["uploads"][0]["uri"].as_str().unwrap().to_string();
-    let expected_record =
-        cardanowall::client::encode_sealed_record(&prepared, &[paid_uri], None, None).unwrap();
+    let before = stub.requests().len();
+    let resume = |seed: Option<&str>| {
+        let mut command = cli(&stub, dir.path());
+        command.args(["seal", "--resume", "state.jsonl"]);
+        command.args(["--receipt-out", "receipt.json"]);
+        if let Some(seed) = seed {
+            command.env("CARDANOWALL_SEED", seed);
+        }
+        command.output().unwrap()
+    };
+    for refused in [resume(None), resume(Some(&"7b".repeat(32)))] {
+        assert_eq!(refused.status.code(), Some(4), "{}", stderr_of(&refused));
+        assert!(path.exists(), "a refused run leaves the file");
+        assert_eq!(stub.requests().len(), before, "nothing was sent");
+    }
 
-    // Attempt 2: resume against the same gateway. It must NOT re-upload the
-    // ciphertext, and it must publish the exact same record bytes.
-    let resumed = cli(&stub, dir.path())
-        .args(["seal", "--resume", "state.json", "--json"])
+    let resumed = resume(Some(&seed_hex));
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr_of(&resumed));
+    let record = decode_record(published_records(&stub).last().unwrap());
+    assert!(record.sigs.is_some());
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("receipt.json")).unwrap()).unwrap();
+    assert_eq!(receipt["signer_ed25519"], signer_hex);
+    // What the run is about to do is said before it does it.
+    let summary = stderr_of(&resumed);
+    for fact in [
+        stub.base_url(),
+        "1 recipient(s), x25519".to_string(),
+        format!("signer {signer_hex}"),
+        "supersedes:  none".to_string(),
+        "1 of 1 item(s)".to_string(),
+        format!("x.bin  sha2-256 {}", &hex::encode(sha256(PLAINTEXT))[..16]),
+        stub_upload_uri(1),
+    ] {
+        assert!(
+            summary.contains(&fact),
+            "the summary lacks {fact:?}: {summary}"
+        );
+    }
+}
+
+/// Two runs on one resume file would store and publish the same content
+/// twice. The file is locked by the run that works on it.
+#[test]
+fn a_resume_file_in_use_is_not_continued_by_a_second_run() {
+    let dir = tempfile::tempdir().unwrap();
+    two_files(dir.path());
+    let stub = stub_holding("/poe/uploads", 2, StubConfig::default());
+    let mut first = run_until_held(
+        &stub,
+        cli(&stub, dir.path())
+            .args(["seal", "--file", "a.bin", "--file", "b.bin"])
+            .args(["--to", &x25519_recipient(2)]),
+    );
+    let name = the_resume_file(dir.path());
+
+    let before = stub.requests().len();
+    let second = cli(&stub, dir.path())
+        .args(["seal", "--resume", &name])
         .output()
         .unwrap();
-    assert_eq!(
-        resumed.status.code(),
-        Some(0),
-        "resume failed: {}",
-        String::from_utf8_lossy(&resumed.stderr)
+    assert_eq!(second.status.code(), Some(4), "{}", stderr_of(&second));
+    assert!(stderr_of(&second).contains("another run"));
+    assert_eq!(stub.requests().len(), before, "the second run sent nothing");
+
+    // The lock goes with the process that held it.
+    first.kill().unwrap();
+    first.wait().unwrap();
+    let resumed = cli(&stub, dir.path())
+        .args(["seal", "--resume", &name])
+        .output()
+        .unwrap();
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr_of(&resumed));
+}
+
+/// A kill in the middle of an append leaves a last line without its line
+/// break: it is cut off before anything is added. Any other line that cannot
+/// be read makes the file unusable.
+#[test]
+fn a_torn_last_line_is_cut_off_and_a_broken_line_elsewhere_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    two_files(dir.path());
+    let stub = stub_holding(
+        "/poe/uploads",
+        2,
+        StubConfig {
+            publish: PublishBehavior::RejectFirstThenAccept,
+            ..StubConfig::default()
+        },
     );
-    assert_eq!(
-        stub.requests_to("/poe/uploads").len(),
-        1,
-        "the resume must reuse the paid upload — the upload count stays 1 across both runs"
+    kill_when_held(
+        &stub,
+        cli(&stub, dir.path())
+            .args(["seal", "--file", "a.bin", "--file", "b.bin"])
+            .args(["--to", &x25519_recipient(3)])
+            .args(["--resume-state", "state.jsonl"]),
     );
-    let records = published_records(&stub);
+    let path = dir.path().join("state.jsonl");
+    let lines = resume_lines(&path);
+    assert_eq!(lines.len(), 3, "the sealed content and one upload");
+
+    let broken = format!("{}\n{}\nnot a line\n{}\n", lines[0], lines[1], lines[2]);
+    std::fs::write(dir.path().join("broken.jsonl"), broken).unwrap();
+    let before = stub.requests().len();
+    let refused = cli(&stub, dir.path())
+        .args(["seal", "--resume", "broken.jsonl"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(4), "{}", stderr_of(&refused));
+    assert_eq!(stub.requests().len(), before);
+
+    let mut torn = std::fs::read(&path).unwrap();
+    torn.extend_from_slice(br#"{"uploaded":{"item_id":""#);
+    std::fs::write(&path, &torn).unwrap();
+    // A run that only asks for the price adds no line and changes nothing.
+    let quoted = cli(&stub, dir.path())
+        .args(["seal", "--resume", "state.jsonl", "--quote"])
+        .output()
+        .unwrap();
+    assert_eq!(quoted.status.code(), Some(0), "{}", stderr_of(&quoted));
+    assert!(
+        std::fs::read(&path).unwrap() == torn,
+        "the file is as it was"
+    );
+    // This gateway refuses the first record, so the run ends after it has
+    // put the second upload on record.
+    let first = cli(&stub, dir.path())
+        .args(["seal", "--resume", "state.jsonl"])
+        .output()
+        .unwrap();
+    assert_eq!(first.status.code(), Some(1), "{}", stderr_of(&first));
     assert_eq!(
-        records.last().unwrap(),
-        &expected_record,
-        "the resumed record must be byte-identical to an uninterrupted publish of the same seal"
+        recorded_uploads(&path),
+        [stub_upload_uri(1), stub_upload_uri(3)],
+        "the half line is gone and the new upload follows the first"
+    );
+    assert!(std::fs::read(&path).unwrap().ends_with(b"\n"));
+
+    let second = cli(&stub, dir.path())
+        .args(["seal", "--resume", "state.jsonl"])
+        .output()
+        .unwrap();
+    assert_eq!(second.status.code(), Some(0), "{}", stderr_of(&second));
+    assert_eq!(stub.requests_to("/poe/uploads").len(), 3);
+}
+
+/// A chunked upload that a failed run left unfinished on the gateway is on
+/// record with its session. The continued run asks the gateway about that
+/// session before it sends the item; a gateway that no longer has the
+/// session gets the item from the start.
+#[test]
+fn an_unfinished_upload_on_record_is_taken_up_with_the_gateway() {
+    let dir = tempfile::tempdir().unwrap();
+    two_files(dir.path());
+    let stub = stub_holding("/poe/uploads", 2, StubConfig::default());
+    kill_when_held(
+        &stub,
+        cli(&stub, dir.path())
+            .args(["seal", "--file", "a.bin", "--file", "b.bin"])
+            .args(["--to", &x25519_recipient(9)])
+            .args(["--resume-state", "state.jsonl"]),
+    );
+    let path = dir.path().join("state.jsonl");
+    let prepared = cardanowall::client::PreparedSeal::from_json(&resume_lines(&path)[1]).unwrap();
+    let line = serde_json::json!({"upload_session": {
+        "item_id": prepared.items()[1].item_id(),
+        "session_id": "sess_left_open",
+    }});
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str(&format!("{line}\n"));
+    std::fs::write(&path, text).unwrap();
+
+    let resumed = cli(&stub, dir.path())
+        .args(["seal", "--resume", "state.jsonl"])
+        .output()
+        .unwrap();
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr_of(&resumed));
+    let asked = stub.requests_to("/poe/uploads/sessions/sess_left_open");
+    assert_eq!(asked.len(), 1, "the session was asked about once");
+    assert_eq!(asked[0].method, "GET");
+    assert_eq!(stub.requests_to("/poe/uploads").len(), 3);
+    assert_eq!(published_records(&stub).len(), 1);
+}
+
+/// A large ciphertext travels in chunks. Its session is on record before the
+/// first chunk, so a run that is killed in the middle leaves behind what the
+/// next one needs: that one sends only the chunks the gateway does not have.
+#[test]
+fn a_killed_upload_in_chunks_goes_on_from_the_chunks_the_gateway_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let plaintext = vec![0u8; DEFAULT_RESUMABLE_THRESHOLD_BYTES as usize];
+    std::fs::write(dir.path().join("large.bin"), &plaintext).unwrap();
+    let second_chunk = "/chunks/1";
+    let stub = stub_holding(second_chunk, 1, StubConfig::default());
+    let path = dir.path().join("state.jsonl");
+    let mut child = run_until_held(
+        &stub,
+        cli(&stub, dir.path())
+            .args(["seal", "--file", "large.bin", "--to", &x25519_recipient(4)])
+            .args(["--resume-state", "state.jsonl"]),
+    );
+    let lines = resume_lines(&path);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(lines.len(), 3, "the session is on record during the upload");
+    let line: serde_json::Value = serde_json::from_str(&lines[2]).unwrap();
+    assert_eq!(line["upload_session"]["session_id"], STUB_SESSION);
+
+    let resumed = cli(&stub, dir.path())
+        .args(["seal", "--resume", "state.jsonl"])
+        .output()
+        .unwrap();
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr_of(&resumed));
+    assert_eq!(stub.requests_to("/poe/uploads/sessions").len(), 1);
+    assert_eq!(stub.requests_to("/chunks/0").len(), 1, "sent once");
+    let sent = stub.requests_to(second_chunk);
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].body == sent[1].body);
+    let record = decode_record(&published_records(&stub)[0]);
+    assert_eq!(record_uris(&record), [stub_upload_uri(1)]);
+    assert!(!path.exists());
+}
+
+/// The session is written before anything is sent into it, so there is no
+/// moment at which the gateway holds a chunk of an upload nobody can find.
+#[test]
+fn the_session_of_an_upload_in_chunks_is_on_record_before_its_first_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    let plaintext = vec![0u8; DEFAULT_RESUMABLE_THRESHOLD_BYTES as usize];
+    std::fs::write(dir.path().join("large.bin"), &plaintext).unwrap();
+    let stub = stub_holding("/chunks/0", 1, StubConfig::default());
+    let mut child = run_until_held(
+        &stub,
+        cli(&stub, dir.path())
+            .args(["seal", "--file", "large.bin", "--to", &x25519_recipient(4)])
+            .args(["--resume-state", "state.jsonl"]),
+    );
+    let lines = resume_lines(&dir.path().join("state.jsonl"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(lines.len(), 3);
+    let line: serde_json::Value = serde_json::from_str(&lines[2]).unwrap();
+    assert_eq!(line["upload_session"]["session_id"], STUB_SESSION);
+
+    // A quiet run says which upload it takes up, and in which session.
+    let quoted = cli(&stub, dir.path())
+        .args(["seal", "--resume", "state.jsonl", "--quote", "--quiet"])
+        .output()
+        .unwrap();
+    let stderr = stderr_of(&quoted);
+    assert_eq!(quoted.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(&format!("large.bin, continued in session {STUB_SESSION}")),
+        "{stderr}"
+    );
+}
+
+/// The layout has a version, and no other version is read: neither a file
+/// that names another one, nor the one-document layout of earlier versions.
+#[test]
+fn a_resume_file_of_another_version_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = StubGateway::start(StubConfig::default());
+    let other_version =
+        "{\"format\":\"label-309-seal-resume\",\"version\":3,\"files\":[\"a.bin\"]}\n";
+    let earlier_layout = serde_json::to_string_pretty(&serde_json::json!({
+        "format": "label-309-seal-resume",
+        "version": 1,
+        "files": ["a.bin"],
+        "uploads": [],
+    }))
+    .unwrap();
+    for (name, text) in [
+        ("other.jsonl", other_version),
+        ("old.json", &earlier_layout),
+    ] {
+        std::fs::write(dir.path().join(name), text).unwrap();
+        let out = cli(&stub, dir.path())
+            .args(["seal", "--resume", name])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(4), "{name}: {}", stderr_of(&out));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(name)).unwrap(),
+            text,
+            "a file that is not continued is not touched"
+        );
+    }
+    assert!(stub.requests().is_empty());
+}
+
+/// A run that could not keep its uploads does not start: the place of the
+/// resume file is proven before the first request, and a file that is there
+/// is never replaced.
+#[test]
+fn nothing_is_sent_when_the_resume_file_cannot_be_written() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.bin"), PLAINTEXT).unwrap();
+    std::fs::write(dir.path().join("blocker"), b"a file, not a directory").unwrap();
+    std::fs::write(dir.path().join("taken.jsonl"), b"somebody's file").unwrap();
+    let stub = StubGateway::start(StubConfig::default());
+    for (state, code) in [("blocker/state.jsonl", 2), ("taken.jsonl", 4)] {
+        let out = cli(&stub, dir.path())
+            .args(["seal", "--file", "a.bin", "--to", &x25519_recipient(4)])
+            .args(["--resume-state", state])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{}", stderr_of(&out));
+    }
+    assert!(stub.requests().is_empty(), "no request reached the gateway");
+    assert_eq!(
+        std::fs::read(dir.path().join("taken.jsonl")).unwrap(),
+        b"somebody's file"
+    );
+}
+
+/// An upload that cannot be put on record is the last thing a run spends.
+/// The run is given a file size limit below the size of its resume file, so
+/// the file can be read and not grown.
+#[cfg(unix)]
+#[test]
+fn an_upload_that_cannot_be_recorded_ends_the_spending() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut seal = vec!["seal".to_string()];
+    for name in ["a.bin", "b.bin", "c.bin"] {
+        std::fs::write(dir.path().join(name), vec![name.as_bytes()[0]; 8192]).unwrap();
+        seal.extend(["--file".to_string(), name.to_string()]);
+    }
+    let stub = stub_holding("/poe/uploads", 2, StubConfig::default());
+    kill_when_held(
+        &stub,
+        cli(&stub, dir.path())
+            .args(&seal)
+            .args(["--to", &x25519_recipient(6)])
+            .args(["--resume-state", "state.jsonl"]),
+    );
+    let path = dir.path().join("state.jsonl");
+    assert_eq!(recorded_uploads(&path), [stub_upload_uri(1)]);
+    let size = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        size > 16 * 1024,
+        "the file is larger than the limit: {size}"
     );
 
-    // A successful resume removes the state file.
+    // `ulimit -f` counts in blocks of 512 or 1024 bytes, depending on the
+    // shell. The signal that comes with the limit is ignored, so the write
+    // fails as it does on a full disk.
+    let mut limited = Command::new("sh");
+    limited
+        .arg("-c")
+        .arg("trap '' XFSZ; ulimit -f 8; exec \"$0\" \"$@\"")
+        .arg(env!("CARGO_BIN_EXE_cardanowall"))
+        .args(["seal", "--resume", "state.jsonl"]);
+    // The environment of a run against the stub, on the wrapped command.
+    let template = cli(&stub, dir.path());
+    limited.current_dir(dir.path());
+    for (name, value) in template.get_envs() {
+        match value {
+            Some(value) => limited.env(name, value),
+            None => limited.env_remove(name),
+        };
+    }
+    let out = limited.output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_of(&out));
+    // b.bin was stored, could not be recorded, and c.bin was never sent.
+    assert_eq!(stub.requests_to("/poe/uploads").len(), 3);
+    assert!(stub.requests_to("/poe/publish").is_empty());
     assert!(
-        !dir.path().join("state.json").exists(),
-        "the resume must delete the state file on success"
+        stderr_of(&out).contains("cardanowall seal --resume state.jsonl"),
+        "{}",
+        stderr_of(&out)
     );
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+
+    // Without the limit the run goes on: the upload that is not on record
+    // is sent again, then the last one, then the record.
+    let resumed = cli(&stub, dir.path())
+        .args(["seal", "--resume", "state.jsonl"])
+        .output()
+        .unwrap();
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr_of(&resumed));
+    assert_eq!(stub.requests_to("/poe/uploads").len(), 5);
+    assert_eq!(
+        record_uris(&decode_record(&published_records(&stub)[0])),
+        [stub_upload_uri(1), stub_upload_uri(4), stub_upload_uri(5)]
+    );
+}
+
+/// The receipt of a seal is a file of its own: not a file that is sealed,
+/// not the resume file of the run, and not the file a continued run reads.
+#[test]
+fn the_receipt_of_a_seal_never_lands_on_another_file_of_the_run() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.bin"), PLAINTEXT).unwrap();
+    std::fs::write(dir.path().join("key.txt"), "stub-test-key").unwrap();
+    let stub = stub_holding("/poe/uploads", 1, StubConfig::default());
+    let new_run = |outputs: &[&str]| {
+        cli(&stub, dir.path())
+            .args(["seal", "--file", "a.bin", "--to", &x25519_recipient(5)])
+            .args(outputs)
+            .output()
+            .unwrap()
+    };
+    for outputs in [
+        &["--receipt-out", "./A.bin"][..],
+        &[
+            "--receipt-out",
+            "state.jsonl",
+            "--resume-state",
+            "state.jsonl",
+        ],
+        &["--receipt-out", "key.txt", "--api-key-file", "key.txt"],
+        &[
+            "--receipt-out",
+            "state",
+            "--resume-state",
+            "state/run.jsonl",
+        ],
+    ] {
+        let refused = new_run(outputs);
+        assert_eq!(refused.status.code(), Some(4), "{}", stderr_of(&refused));
+        assert!(stub.requests().is_empty(), "{outputs:?}");
+    }
+    assert_eq!(std::fs::read(dir.path().join("a.bin")).unwrap(), PLAINTEXT);
+    assert!(resume_files(dir.path()).is_empty());
+
+    kill_when_held(
+        &stub,
+        cli(&stub, dir.path())
+            .args(["seal", "--file", "a.bin", "--to", &x25519_recipient(5)])
+            .args(["--resume-state", "state.jsonl"]),
+    );
+    let path = dir.path().join("state.jsonl");
+    let (state, before) = (std::fs::read(&path).unwrap(), stub.requests().len());
+    let refused = cli(&stub, dir.path())
+        .args([
+            "seal",
+            "--resume",
+            "state.jsonl",
+            "--receipt-out",
+            "state.jsonl",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(4), "{}", stderr_of(&refused));
+    assert_eq!(stub.requests().len(), before);
+    assert!(
+        std::fs::read(&path).unwrap() == state,
+        "the resume file is as it was"
+    );
+}
+
+/// The price of a continued run is asked for again and held to the rules of
+/// a new run: `--quote` prints it and stops, and a price above the limit is
+/// refused before anything is stored. The limit of the first run still
+/// holds, until the continued run names its own.
+#[test]
+fn a_continued_run_is_held_to_the_limit_of_the_first_run_unless_it_names_another() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.bin"), PLAINTEXT).unwrap();
+    // The price has risen by the time the run is continued.
+    let stub = stub_holding(
+        "/poe/uploads",
+        1,
+        StubConfig {
+            quote_amounts: vec!["1500000".to_string(), "2500000".to_string()],
+            ..StubConfig::default()
+        },
+    );
+    kill_when_held(
+        &stub,
+        cli(&stub, dir.path())
+            .args(["seal", "--file", "a.bin", "--to", &x25519_recipient(7)])
+            .args(["--max-usd", "2.00", "--resume-state", "state.jsonl"]),
+    );
+    let path = dir.path().join("state.jsonl");
+    assert_eq!(resume_header(&path)["max_usd_micros"], 2_000_000);
+    let resume = |more: &[&str]| {
+        cli(&stub, dir.path())
+            .args(["seal", "--resume", "state.jsonl"])
+            .args(more)
+            .output()
+            .unwrap()
+    };
+
+    let quoted = resume(&["--quote", "--max-usd", "3.00", "--json"]);
+    assert_eq!(quoted.status.code(), Some(0), "{}", stderr_of(&quoted));
+    let price: serde_json::Value = serde_json::from_slice(&quoted.stdout).unwrap();
+    assert_eq!(price["quote"]["amount_usd_micros"], "2500000");
+
+    let above = resume(&[]);
+    assert_eq!(above.status.code(), Some(1), "{}", stderr_of(&above));
+    assert_eq!(stub.requests_to("/poe/uploads").len(), 1, "nothing stored");
+    assert!(path.exists(), "neither run touched the file");
+    assert!(recorded_uploads(&path).is_empty());
+
+    let allowed = resume(&["--max-usd", "3.00"]);
+    assert_eq!(allowed.status.code(), Some(0), "{}", stderr_of(&allowed));
+    assert_eq!(published_records(&stub).len(), 1);
+    assert!(!path.exists());
+}
+
+/// A continued run is about the files of the user, to recipients and to a
+/// passphrase alike. A resume file whose sealed content names other digests
+/// than those files have is refused, and so is one whose files are gone.
+#[test]
+fn a_continued_run_compares_the_sealed_content_with_the_files() {
+    for to_recipients in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("draft.bin"), PLAINTEXT).unwrap();
+        let stub = StubGateway::start(StubConfig {
+            publish: PublishBehavior::RejectFirstThenAccept,
+            ..StubConfig::default()
+        });
+        let mut seal = cli(&stub, dir.path());
+        seal.args(["seal", "--file", "draft.bin"]);
+        seal.args(["--resume-state", "state.jsonl"]);
+        if to_recipients {
+            seal.args(["--to", &x25519_recipient(4)]);
+        } else {
+            seal.env("CARDANOWALL_PASSPHRASE", "correct horse battery staple");
+        }
+        let first = seal.output().unwrap();
+        assert_eq!(first.status.code(), Some(1), "{}", stderr_of(&first));
+        let before = stub.requests().len();
+        let resume = || {
+            cli(&stub, dir.path())
+                .args(["seal", "--resume", "state.jsonl"])
+                .output()
+                .unwrap()
+        };
+
+        // The file changed since it was sealed.
+        std::fs::write(dir.path().join("draft.bin"), b"another content").unwrap();
+        let changed = resume();
+        assert_eq!(changed.status.code(), Some(4), "{}", stderr_of(&changed));
+        // The file is gone.
+        std::fs::remove_file(dir.path().join("draft.bin")).unwrap();
+        let missing = resume();
+        assert_eq!(missing.status.code(), Some(4), "{}", stderr_of(&missing));
+        assert!(stderr_of(&missing).contains("--skip-plaintext-recheck"));
+        assert_eq!(stub.requests().len(), before, "nothing was sent");
+        assert!(dir.path().join("state.jsonl").exists());
+
+        // The same file again: the run goes on.
+        std::fs::write(dir.path().join("draft.bin"), PLAINTEXT).unwrap();
+        let resumed = resume();
+        assert_eq!(resumed.status.code(), Some(0), "{}", stderr_of(&resumed));
+        assert_eq!(stub.requests_to("/poe/uploads").len(), 1);
+    }
+}
+
+/// `--skip-plaintext-recheck` continues without the files, and the summary
+/// says that nothing was compared.
+#[test]
+fn a_continued_run_without_its_files_goes_on_only_when_the_comparison_is_waived() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("draft.bin"), PLAINTEXT).unwrap();
+    let stub = StubGateway::start(StubConfig {
+        publish: PublishBehavior::RejectFirstThenAccept,
+        ..StubConfig::default()
+    });
+    let first = cli(&stub, dir.path())
+        .args(["seal", "--file", "draft.bin", "--to", &x25519_recipient(7)])
+        .args(["--resume-state", "state.jsonl"])
+        .output()
+        .unwrap();
+    assert_eq!(first.status.code(), Some(1));
+    std::fs::remove_file(dir.path().join("draft.bin")).unwrap();
+
+    let waived = cli(&stub, dir.path())
+        .args([
+            "seal",
+            "--resume",
+            "state.jsonl",
+            "--skip-plaintext-recheck",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(waived.status.code(), Some(0), "{}", stderr_of(&waived));
+    assert!(stderr_of(&waived).contains("NOT compared"));
+    assert!(stderr_of(&waived).contains("stored:"));
+    assert_eq!(stub.requests_to("/poe/uploads").len(), 1);
+}
+
+/// The summary of a continued run exists for what the comparison with the
+/// files cannot vouch for, so a quiet run shows it too: the gateway, and
+/// that nothing was compared. What is stored already is progress.
+#[test]
+fn a_quiet_continued_run_still_shows_what_it_takes_from_the_resume_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("draft.bin"), PLAINTEXT).unwrap();
+    let stub = StubGateway::start(StubConfig {
+        publish: PublishBehavior::RejectFirstThenAccept,
+        ..StubConfig::default()
+    });
+    let first = cli(&stub, dir.path())
+        .args(["seal", "--file", "draft.bin", "--to", &x25519_recipient(7)])
+        .args(["--resume-state", "state.jsonl"])
+        .output()
+        .unwrap();
+    assert_eq!(first.status.code(), Some(1));
+    std::fs::remove_file(dir.path().join("draft.bin")).unwrap();
+
+    let quiet = cli(&stub, dir.path())
+        .args(["seal", "--resume", "state.jsonl", "--quiet"])
+        .arg("--skip-plaintext-recheck")
+        .output()
+        .unwrap();
+    let stderr = stderr_of(&quiet);
+    assert_eq!(quiet.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(&format!("gateway:     {}", stub.base_url())),
+        "{stderr}"
+    );
+    assert!(stderr.contains("NOT compared"), "{stderr}");
+    assert!(!stderr.contains("stored:"), "{stderr}");
+    assert!(!stderr.contains("items:"), "{stderr}");
+}
+
+/// The gateway of a continued run is the one of this command line, never
+/// the one the file names, and it has to be the gateway the content is
+/// stored on.
+#[test]
+fn a_continued_run_goes_only_to_the_gateway_the_content_is_stored_on() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("draft.bin"), PLAINTEXT).unwrap();
+    let stub = StubGateway::start(StubConfig {
+        publish: PublishBehavior::Reject,
+        ..StubConfig::default()
+    });
+    let first = cli(&stub, dir.path())
+        .args(["seal", "--file", "draft.bin", "--to", &x25519_recipient(3)])
+        .args(["--resume-state", "state.jsonl"])
+        .output()
+        .unwrap();
+    assert_eq!(first.status.code(), Some(1));
+
+    // The same content, with another address in the first line.
+    let path = dir.path().join("state.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let before = stub.requests().len();
+    let resumed_from = |address: &str| {
+        std::fs::write(&path, text.replacen(&stub.base_url(), address, 1)).unwrap();
+        assert_eq!(resume_header(&path)["gateway_base_url"], address);
+        let resumed = cli(&stub, dir.path())
+            .args(["seal", "--resume", "state.jsonl"])
+            .output()
+            .unwrap();
+        assert_eq!(resumed.status.code(), Some(4), "{}", stderr_of(&resumed));
+        assert_eq!(stub.requests().len(), before, "the key went nowhere");
+        stderr_of(&resumed)
+    };
+
+    // An address a gateway could have is named, so the user can select it.
+    let elsewhere = resumed_from("https://other-gateway.example/api/v1");
+    assert!(elsewhere.contains("https://other-gateway.example/api/v1"));
+    // What no run could have been started on is not repeated.
+    for unusable in [
+        "http://attacker.example.invalid/api/v1",
+        "https://user:hunter2@attacker.example.invalid/api/v1",
+        "attacker.example.invalid says: run this",
+    ] {
+        let refused = resumed_from(unusable);
+        assert!(!refused.contains("attacker.example.invalid"), "{refused}");
+        assert!(refused.contains("no usable address"), "{refused}");
+    }
 }
 
 #[test]
 fn seal_resume_refuses_any_input_flag() {
     let dir = tempfile::tempdir().unwrap();
     let stub = StubGateway::start(StubConfig::default());
-    // --resume together with a content-shaping flag is a usage error, caught
-    // before the state file is even read (so the path need not exist).
+    // A content-shaping flag is refused before the file is read, so the
+    // path need not exist.
     let out = cli(&stub, dir.path())
-        .args([
-            "seal",
-            "--resume",
-            "nonexistent.json",
-            "--file",
-            "whatever.bin",
-        ])
+        .args(["seal", "--resume", "nonexistent.jsonl"])
+        .args(["--file", "whatever.bin"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(4));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("--file"),
-        "stderr must name --file: {stderr}"
-    );
-    assert!(
-        stub.requests().is_empty(),
-        "the refusal must fire before any network call"
-    );
+    assert!(stderr_of(&out).contains("--file"), "{}", stderr_of(&out));
+    assert!(stub.requests().is_empty());
 }
 
+/// A record that failed for good is the end of its publish, and the resume
+/// file is what is left to say what was sealed and stored.
 #[test]
-fn seal_resume_of_a_signed_publish_requires_the_seed_then_signs() {
+fn a_record_that_failed_for_good_keeps_its_resume_file() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("x.bin"), PLAINTEXT).unwrap();
-    let seed_hex = "7a".repeat(32);
-    let recipient = age_recipient(
-        "age",
-        &derive_x25519_keypair(&[8u8; 32]).unwrap().public_key,
-    );
-
-    // A signed publish that fails after the upload → the state records signed:true.
-    // One gateway serves the failed run and the resume (reject then accept).
+    std::fs::write(dir.path().join("a.bin"), PLAINTEXT).unwrap();
     let stub = StubGateway::start(StubConfig {
-        publish: PublishBehavior::RejectFirstThenAccept,
-        ..StubConfig::default()
-    });
-    let first = cli(&stub, dir.path())
-        .args([
-            "seal",
-            "--file",
-            "x.bin",
-            "--to",
-            &recipient,
-            "--sign",
-            "--resume-state",
-            "state.json",
-        ])
-        .env("CARDANOWALL_SEED", &seed_hex)
-        .output()
-        .unwrap();
-    assert_eq!(first.status.code(), Some(1));
-    assert_eq!(read_state(&dir.path().join("state.json"))["signed"], true);
-
-    // Resume WITHOUT the seed: refused (exit 4), and the state file is left in
-    // place for a retry that supplies the seed. No network call is made.
-    let before = stub.requests().len();
-    let no_seed = cli(&stub, dir.path())
-        .args(["seal", "--resume", "state.json"])
-        .output()
-        .unwrap();
-    assert_eq!(no_seed.status.code(), Some(4));
-    let stderr = String::from_utf8_lossy(&no_seed.stderr);
-    assert!(stderr.contains("signed"), "stderr: {stderr}");
-    assert!(stderr.contains("--seed"), "stderr: {stderr}");
-    assert!(
-        dir.path().join("state.json").exists(),
-        "a refused resume must not delete the state file"
-    );
-    assert_eq!(
-        stub.requests().len(),
-        before,
-        "the seed is required before any network call"
-    );
-
-    // Resume WITH the seed: the published record carries the seed's signature,
-    // and the pre-publish summary announces the signer.
-    let signed_resume = cli(&stub, dir.path())
-        .args(["seal", "--resume", "state.json", "--receipt-out", "r.json"])
-        .env("CARDANOWALL_SEED", &seed_hex)
-        .output()
-        .unwrap();
-    assert_eq!(
-        signed_resume.status.code(),
-        Some(0),
-        "signed resume failed: {}",
-        String::from_utf8_lossy(&signed_resume.stderr)
-    );
-    let seed: [u8; 32] = hex::decode(&seed_hex).unwrap().try_into().unwrap();
-    let signer = cardanowall::seed_derive::signer_from_seed(&seed).unwrap();
-    let expected_pubkey = {
-        use cardanowall::client::Signer as _;
-        hex::encode(signer.signer_pubkey())
-    };
-    // The published wire record actually carries the signature.
-    let record = decode_record(published_records(&stub).last().unwrap());
-    assert!(record.sigs.is_some(), "the resumed record must be signed");
-    // The summary announced the signer identity before publishing.
-    let signed_stderr = String::from_utf8_lossy(&signed_resume.stderr);
-    assert!(
-        signed_stderr.contains(&format!("signer {expected_pubkey}")),
-        "the summary must announce the signer: {signed_stderr}"
-    );
-    // The receipt binds the same identity.
-    let receipt = read_state(&dir.path().join("r.json"));
-    assert_eq!(receipt["signed"], true);
-    assert_eq!(
-        receipt["signer_ed25519"].as_str().unwrap(),
-        expected_pubkey,
-        "the signature must be from the resumed seed's identity"
-    );
-}
-
-#[test]
-fn seal_resume_refuses_a_gateway_the_state_was_not_created_against() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("draft.bin"), PLAINTEXT).unwrap();
-    let recipient = age_recipient(
-        "age",
-        &derive_x25519_keypair(&[3u8; 32]).unwrap().public_key,
-    );
-
-    let stub = StubGateway::start(StubConfig {
-        publish: PublishBehavior::Reject,
-        ..StubConfig::default()
-    });
-    let first = cli(&stub, dir.path())
-        .args([
-            "seal",
-            "--file",
-            "draft.bin",
-            "--to",
-            &recipient,
-            "--resume-state",
-            "state.json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(first.status.code(), Some(1));
-
-    // Tamper the persisted gateway URL to an attacker endpoint, keeping the
-    // prepared-seal integrity tag intact (only the URL was changed).
-    let state_path = dir.path().join("state.json");
-    let mut state = read_state(&state_path);
-    state["gateway_base_url"] = serde_json::json!("http://attacker.example.invalid/api/v1");
-    write_state(&state_path, &state);
-
-    // The resume resolves the gateway from trusted sources (env points at the
-    // real stub), sees it differs from the persisted URL, and refuses — WITHOUT
-    // contacting either the real gateway or the attacker endpoint.
-    let before = stub.requests().len();
-    let resumed = cli(&stub, dir.path())
-        .args(["seal", "--resume", "state.json"])
-        .output()
-        .unwrap();
-    assert_eq!(resumed.status.code(), Some(4));
-    let stderr = String::from_utf8_lossy(&resumed.stderr);
-    assert!(
-        stderr.contains("created against") && stderr.contains("attacker.example.invalid"),
-        "stderr must flag the gateway mismatch: {stderr}"
-    );
-    assert_eq!(
-        stub.requests().len(),
-        before,
-        "a mismatched-gateway resume must make no network call (bearer key stays put)"
-    );
-}
-
-#[test]
-fn seal_resume_refuses_a_swapped_prepared_seal_that_does_not_match_the_files() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("draft.bin"), PLAINTEXT).unwrap();
-    let recipient = age_recipient(
-        "age",
-        &derive_x25519_keypair(&[4u8; 32]).unwrap().public_key,
-    );
-
-    let stub = StubGateway::start(StubConfig {
-        publish: PublishBehavior::Reject,
-        ..StubConfig::default()
-    });
-    let first = cli(&stub, dir.path())
-        .args([
-            "seal",
-            "--file",
-            "draft.bin",
-            "--to",
-            &recipient,
-            "--resume-state",
-            "state.json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(first.status.code(), Some(1));
-
-    // Forge a DIFFERENT but perfectly valid prepared seal (over content the user
-    // never sealed) and fix the integrity tag, defeating layer (a). The
-    // load-bearing plaintext re-anchor must still reject it: draft.bin does not
-    // hash to the swapped seal's claims.
-    let swapped = {
-        use cardanowall::client::{
-            seal_prepare, SealPrepareInput, SealPrepareItem, SealedKemChoice,
-        };
-        let key = derive_x25519_keypair(&[5u8; 32])
-            .unwrap()
-            .public_key
-            .to_vec();
-        let input =
-            SealPrepareInput::new(vec![SealPrepareItem::new(b"attacker content")], vec![key])
-                .with_kem(SealedKemChoice::X25519);
-        seal_prepare(&input).unwrap().to_json()
-    };
-    let digest = hex::encode(cardanowall::hash::sha256(swapped.as_bytes()));
-    let state_path = dir.path().join("state.json");
-    let mut state = read_state(&state_path);
-    state["prepared_seal"] = serde_json::json!(swapped);
-    state["prepared_sha256"] = serde_json::json!(digest);
-    write_state(&state_path, &state);
-
-    let before = stub.requests().len();
-    let resumed = cli(&stub, dir.path())
-        .args(["seal", "--resume", "state.json"])
-        .output()
-        .unwrap();
-    assert_eq!(resumed.status.code(), Some(4));
-    let stderr = String::from_utf8_lossy(&resumed.stderr);
-    assert!(
-        stderr.contains("no longer matches") || stderr.contains("did not seal"),
-        "stderr must flag the plaintext mismatch: {stderr}"
-    );
-    assert_eq!(
-        stub.requests().len(),
-        before,
-        "the plaintext re-anchor must fail before any network call"
-    );
-}
-
-#[test]
-fn seal_resume_surfaces_a_tampered_supersedes_in_the_summary() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("draft.bin"), PLAINTEXT).unwrap();
-    let recipient = age_recipient(
-        "age",
-        &derive_x25519_keypair(&[6u8; 32]).unwrap().public_key,
-    );
-
-    let stub = StubGateway::start(StubConfig {
-        publish: PublishBehavior::RejectFirstThenAccept,
-        ..StubConfig::default()
-    });
-    let first = cli(&stub, dir.path())
-        .args([
-            "seal",
-            "--file",
-            "draft.bin",
-            "--to",
-            &recipient,
-            "--resume-state",
-            "state.json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(first.status.code(), Some(1));
-
-    // Inject a supersedes link the original run never had (it is not derived
-    // from the user's files, so the re-anchor cannot catch it).
-    let tx = "ab".repeat(32);
-    let state_path = dir.path().join("state.json");
-    let mut state = read_state(&state_path);
-    state["supersedes"] = serde_json::json!(tx);
-    write_state(&state_path, &state);
-
-    let resumed = cli(&stub, dir.path())
-        .args(["seal", "--resume", "state.json"])
-        .output()
-        .unwrap();
-    assert_eq!(
-        resumed.status.code(),
-        Some(0),
-        "resume failed: {}",
-        String::from_utf8_lossy(&resumed.stderr)
-    );
-    // The pre-publish summary makes the injected supersedes visible.
-    let stderr = String::from_utf8_lossy(&resumed.stderr);
-    assert!(
-        stderr.contains(&format!("supersedes:  {tx}")),
-        "the summary must surface the tampered supersedes: {stderr}"
-    );
-}
-
-#[test]
-fn seal_resume_requires_the_files_unless_the_recheck_is_explicitly_waived() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("draft.bin"), PLAINTEXT).unwrap();
-    let recipient = age_recipient(
-        "age",
-        &derive_x25519_keypair(&[7u8; 32]).unwrap().public_key,
-    );
-
-    let stub = StubGateway::start(StubConfig {
-        publish: PublishBehavior::RejectFirstThenAccept,
-        ..StubConfig::default()
-    });
-    let first = cli(&stub, dir.path())
-        .args([
-            "seal",
-            "--file",
-            "draft.bin",
-            "--to",
-            &recipient,
-            "--resume-state",
-            "state.json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(first.status.code(), Some(1));
-
-    // The input file is gone at resume time.
-    std::fs::remove_file(dir.path().join("draft.bin")).unwrap();
-
-    // Without the waiver: a hard failure that names the escape hatch, and no
-    // network call.
-    let before = stub.requests().len();
-    let missing = cli(&stub, dir.path())
-        .args(["seal", "--resume", "state.json"])
-        .output()
-        .unwrap();
-    assert_eq!(missing.status.code(), Some(4));
-    let stderr = String::from_utf8_lossy(&missing.stderr);
-    assert!(
-        stderr.contains("--skip-plaintext-recheck"),
-        "stderr must name the opt-out: {stderr}"
-    );
-    assert_eq!(
-        stub.requests().len(),
-        before,
-        "no network before the waiver"
-    );
-
-    // With the waiver: the resume proceeds and the summary flags the waived check.
-    let waived = cli(&stub, dir.path())
-        .args(["seal", "--resume", "state.json", "--skip-plaintext-recheck"])
-        .output()
-        .unwrap();
-    assert_eq!(
-        waived.status.code(),
-        Some(0),
-        "waived resume failed: {}",
-        String::from_utf8_lossy(&waived.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&waived.stderr).contains("NOT re-verified"),
-        "the summary must flag the waived recheck"
-    );
-}
-
-#[test]
-fn seal_passphrase_failure_writes_no_state_and_says_it_cannot_resume() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("secret.bin"), PLAINTEXT).unwrap();
-
-    let stub = StubGateway::start(StubConfig {
-        publish: PublishBehavior::Reject,
+        publish: PublishBehavior::FailedBefore,
         ..StubConfig::default()
     });
     let out = cli(&stub, dir.path())
-        .args([
-            "seal",
-            "--file",
-            "secret.bin",
-            "--passphrase",
-            "correct horse battery staple",
-        ])
+        .args(["seal", "--file", "a.bin", "--to", &x25519_recipient(1)])
+        .args(["--resume-state", "state.jsonl", "--json"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr_of(&out));
+    let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(outcome["status"], "failed");
+    assert_eq!(
+        recorded_uploads(&dir.path().join("state.jsonl")),
+        [stub_upload_uri(1)]
+    );
+}
 
-    // No resume-state file anywhere: a passphrase seal has no resumable artifact.
-    assert!(
-        resume_state_files(dir.path()).is_empty(),
-        "a passphrase seal must not write a resume-state file"
+/// The file goes last. When the outcome of a published record could not be
+/// written, the file is what a later run asks the gateway with again.
+#[cfg(unix)]
+#[test]
+fn a_seal_whose_outcome_could_not_be_written_keeps_its_resume_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.bin"), PLAINTEXT).unwrap();
+    let stub = StubGateway::start(StubConfig::default());
+    let mut child = cli(&stub, dir.path())
+        .args(["seal", "--file", "a.bin", "--to", &x25519_recipient(1)])
+        .args(["--resume-state", "state.jsonl", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The reader goes away while the command is still talking to the gateway.
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_of(&out));
+    assert_eq!(stub.requests_to("/poe/publish").len(), 1);
+    assert!(dir.path().join("state.jsonl").exists());
+
+    let resumed = cli(&stub, dir.path())
+        .args(["seal", "--resume", "state.jsonl", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(resumed.status.code(), Some(0), "{}", stderr_of(&resumed));
+    assert_eq!(stub.requests_to("/poe/uploads").len(), 1);
+    let sent = published_records(&stub);
+    assert_eq!(sent[1], sent[0]);
+    assert!(!dir.path().join("state.jsonl").exists());
+}
+
+/// A quote that runs out is replaced, before the ciphertext is stored or after.
+/// The user agreed to dollars, so a replacement in another currency is not
+/// consumed, and what was stored by then stays usable.
+#[test]
+fn seal_does_not_consume_a_replacement_quote_in_another_currency() {
+    for (currencies, stored) in [(vec!["USD", "EUR"], 0), (vec!["USD", "USD", "EUR"], 1)] {
+        let quotes = currencies.len();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.bin"), PLAINTEXT).unwrap();
+        let stub = StubGateway::start(StubConfig {
+            expired_quotes: quotes - 1,
+            quote_currencies: currencies,
+            ..StubConfig::default()
+        });
+        let out = cli(&stub, dir.path())
+            .args(["seal", "--file", "note.bin", "--to-self", "--yes"])
+            .env("CARDANOWALL_SEED", "5e".repeat(32))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(stub.requests_to("/poe/quote").len(), quotes);
+        assert_eq!(stub.requests_to("/poe/uploads").len(), stored);
+        assert!(stub.requests_to("/poe/publish").is_empty());
+        let kept = dir.path().join(the_resume_file(dir.path()));
+        assert_eq!(recorded_uploads(&kept).len(), stored);
+    }
+}
+
+/// The total the stub quotes for a publish once its content is stored: the
+/// network fee and the service fee, without the storage forecast.
+fn publish_part_usd_micros(stub: &StubGateway) -> u64 {
+    let dir = tempfile::tempdir().unwrap();
+    let quote: serde_json::Value = serde_json::from_slice(
+        &cli(stub, dir.path())
+            .args(["submit", "--hash", &"00".repeat(32), "--quote", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let part = |name: &str| -> u64 {
+        quote["quote"]["breakdown"][name]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    part("network_usd_micros") + part("service_usd_micros")
+}
+
+/// The resume file keeps what the gateway charged for every stored
+/// ciphertext. A continued run is held against that charge plus what the
+/// publish costs, to the micro-dollar.
+#[test]
+fn a_continued_run_counts_what_storage_was_charged() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("draft.bin"), PLAINTEXT).unwrap();
+    // Storage is charged more than the quote forecast for it.
+    let charged: u64 = 700_000;
+    let stub = StubGateway::start(StubConfig {
+        upload_charge_usd_micros: Some(charged),
+        ..StubConfig::default()
+    });
+    let path = dir.path().join("state.jsonl");
+    let resume = |limit: u64| {
+        let usd = format!("{}.{:06}", limit / 1_000_000, limit % 1_000_000);
+        cli(&stub, dir.path())
+            .args(["seal", "--resume", "state.jsonl", "--max-usd", &usd])
+            .output()
+            .unwrap()
+    };
+    let charge_on_record = || -> serde_json::Value {
+        let line: serde_json::Value = serde_json::from_str(&resume_lines(&path)[2]).unwrap();
+        line["uploaded"]["charged_usd_micros"].clone()
+    };
+
+    // Without a limit of its own the run may spend the price it was shown,
+    // which the storage charge has pushed the total above: no publish.
+    let first = cli(&stub, dir.path())
+        .args(["seal", "--file", "draft.bin", "--to", &x25519_recipient(4)])
+        .args(["--resume-state", "state.jsonl"])
+        .output()
+        .unwrap();
+    assert_eq!(first.status.code(), Some(1));
+    assert!(stub.requests_to("/poe/publish").is_empty());
+    assert_eq!(charge_on_record(), charged);
+
+    // One micro-dollar short of what storage was charged plus the publish.
+    let total = charged + publish_part_usd_micros(&stub);
+    let too_low = resume(total - 1);
+    assert_eq!(too_low.status.code(), Some(1), "{}", stderr_of(&too_low));
+    assert!(stub.requests_to("/poe/publish").is_empty());
+    assert_eq!(
+        charge_on_record(),
+        charged,
+        "a refused run keeps the charge"
     );
 
-    // The error explains why, in one line.
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let enough = resume(total);
+    assert_eq!(enough.status.code(), Some(0), "{}", stderr_of(&enough));
+    assert_eq!(stub.requests_to("/poe/uploads").len(), 1, "stored once");
+    assert_eq!(published_records(&stub).len(), 1);
+    assert!(!path.exists());
+}
+
+/// What a continued run is asked to agree to is the price of the whole
+/// publish: what storage was charged already, and what is still to come.
+/// `--quote` names both, and a run without a limit may spend that price and
+/// no more.
+#[test]
+fn a_continued_run_shows_the_price_with_what_was_charged_already() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("draft.bin"), PLAINTEXT).unwrap();
+    // The quote is 1.50 in all, 0.20 of it for storage, and storing the file
+    // is charged 0.70.
+    let stub = StubGateway::start(StubConfig {
+        upload_charge_usd_micros: Some(700_000),
+        ..StubConfig::default()
+    });
+    let first = cli(&stub, dir.path())
+        .args(["seal", "--file", "draft.bin", "--to", &x25519_recipient(4)])
+        .args(["--resume-state", "state.jsonl"])
+        .output()
+        .unwrap();
+    assert_eq!(first.status.code(), Some(1), "above the price it was shown");
+    let resume = |more: &[&str]| {
+        cli(&stub, dir.path())
+            .args(["seal", "--resume", "state.jsonl"])
+            .args(more)
+            .output()
+            .unwrap()
+    };
+
+    let quoted = resume(&["--quote", "--json"]);
+    assert_eq!(quoted.status.code(), Some(0), "{}", stderr_of(&quoted));
+    let price: serde_json::Value = serde_json::from_slice(&quoted.stdout).unwrap();
+    assert_eq!(price["price_usd_micros"], "2000000");
+    assert_eq!(price["charged_usd_micros"], "700000");
+    assert_eq!(price["quote"]["amount_usd_micros"], "1500000");
+
+    let refused = resume(&["--max-usd", "1.99"]);
+    assert_eq!(refused.status.code(), Some(1));
+    let stderr = stderr_of(&refused);
     assert!(
-        stderr.contains("cannot be resumed"),
-        "stderr must explain that a passphrase seal cannot be resumed: {stderr}"
+        stderr.contains("$2.00 in total, $0.70 of it charged already"),
+        "{stderr}"
     );
+    assert!(stub.requests_to("/poe/publish").is_empty());
+
+    let finished = resume(&[]);
+    assert_eq!(finished.status.code(), Some(0), "{}", stderr_of(&finished));
+    assert_eq!(stub.requests_to("/poe/uploads").len(), 1, "stored once");
 }

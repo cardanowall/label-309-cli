@@ -3,10 +3,10 @@
 //! Generated from the same clap command tree the binary uses, so the completions
 //! never drift from the real flags. Install instructions live in the crate README.
 
-use clap::{Args, CommandFactory, ValueEnum};
+use clap::{Args, ValueEnum};
 use clap_complete::{generate, Shell};
 
-use crate::cli::Cli;
+use crate::output::stdout_bytes;
 use crate::util::CliError;
 
 /// Arguments for `cardanowall completion`.
@@ -44,17 +44,16 @@ impl From<CompletionShell> for Shell {
 
 /// Run the `completion` command: write the script to stdout.
 ///
+/// The script is generated in memory and written once, so a reader that stops
+/// early (`completion bash | head -1`) ends the command quietly.
+///
 /// # Errors
 ///
-/// Infallible in practice; returns `Ok(())`.
+/// Returns [`CliError`] (exit `2`) when stdout cannot be written.
 pub fn run(args: CompletionArgs) -> Result<(), CliError> {
-    let mut cmd = Cli::command();
+    let mut cmd = crate::cli::command();
     let bin_name = cmd.get_name().to_string();
-    generate(
-        Shell::from(args.shell),
-        &mut cmd,
-        bin_name,
-        &mut std::io::stdout(),
-    );
-    Ok(())
+    let mut script = Vec::new();
+    generate(Shell::from(args.shell), &mut cmd, bin_name, &mut script);
+    stdout_bytes(&script)
 }

@@ -8,8 +8,9 @@
 //! built-in default chain
 //! ```
 //!
-//! First non-empty source wins; lower-precedence sources are NOT merged in. URL
-//! shape is validated here (https-only, except loopback).
+//! First non-empty source wins; lower-precedence sources are NOT merged in.
+//! Every address is checked and brought into its one spelling by
+//! [`crate::util::Endpoint`].
 //!
 //! Deny-hosts is the one slot with a second axis: the user's entries (picked
 //! by the same first-non-empty precedence) are APPENDED to the built-in SSRF
@@ -20,12 +21,14 @@
 //! escape hatch for a private-network resolver the defaults would block —
 //! and replacing with no entries at all disables the deny list entirely.
 
-use cardanowall::verifier::content::ARWEAVE_GATEWAY_DEFAULTS;
 use cardanowall::verifier::fetch::DENY_HOSTS_DEFAULT;
-use cardanowall::verifier::KOIOS_MAINNET_URL;
+use cardanowall::verifier::{check_gateways, Gateways, ARWEAVE_GATEWAY_DEFAULTS};
 
 use crate::config::read_config_file::CardanoWallConfig;
-use crate::util::CliError;
+use crate::errln;
+use crate::output::Foreign;
+use crate::secret::argv_warning;
+use crate::util::{CliError, Endpoint};
 
 /// The resolved gateway chains and scalars the verifier / inbox paths consume.
 ///
@@ -34,8 +37,10 @@ use crate::util::CliError;
 /// the project id.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct ResolvedGateways {
-    /// Cardano (Koios-compatible) gateway chain.
-    pub cardano_gateway_chain: Vec<String>,
+    /// Cardano (Koios-compatible) explorers, when any source names one.
+    /// `None` leaves the choice to the verifier: the public explorer of the
+    /// network the run is about.
+    pub cardano_gateway_chain: Option<Vec<String>>,
     /// Blockfrost project id, when configured.
     pub blockfrost_project_id: Option<String>,
     /// Arweave gateway chain.
@@ -67,6 +72,21 @@ impl std::fmt::Debug for ResolvedGateways {
             )
             .field("deny_hosts", &self.deny_hosts)
             .finish()
+    }
+}
+
+impl ResolvedGateways {
+    /// The storage gateways in the form the SDK's content walk takes.
+    ///
+    /// # Errors
+    ///
+    /// An address is not one a gateway can have (exit `4`).
+    pub fn storage_gateways(&self, command: &str) -> Result<Gateways, CliError> {
+        check_gateways(
+            Some(&self.arweave_gateway_chain),
+            self.ipfs_gateway_chain.as_deref(),
+        )
+        .map_err(|e| CliError::input(format!("{command}: {e}")))
     }
 }
 
@@ -113,19 +133,21 @@ impl std::fmt::Debug for GatewayFlags {
 pub trait GatewayEnv {
     /// Read an environment variable.
     fn var(&self, key: &str) -> Option<String>;
+    /// Write a warning line to stderr.
+    fn warn(&self, message: &str);
 }
 
-/// The production env: real process environment.
+/// The production env: real process environment, real stderr.
 pub struct SystemGatewayEnv;
 
 impl GatewayEnv for SystemGatewayEnv {
     fn var(&self, key: &str) -> Option<String> {
         std::env::var(key).ok()
     }
-}
 
-fn default_cardano_chain() -> Vec<String> {
-    vec![KOIOS_MAINNET_URL.to_string()]
+    fn warn(&self, message: &str) {
+        errln!("{message}");
+    }
 }
 
 fn default_arweave_chain() -> Vec<String> {
@@ -155,24 +177,33 @@ fn split_env_list(value: Option<&str>) -> Option<Vec<String>> {
     }
 }
 
+/// Where a chain of addresses came from, for the text of an error about it.
+struct ChainSources {
+    flag: &'static str,
+    env: &'static str,
+    config_key: &'static str,
+}
+
+/// Pick the chain of the first source that names one, with that source's
+/// name. `None` when no source names any.
 fn pick_chain(
+    sources: &ChainSources,
     flag: &[String],
     env: Option<&str>,
     cfg: Option<Vec<String>>,
-    fallback: Vec<String>,
-) -> Vec<String> {
+) -> Option<(Vec<String>, String)> {
     if !flag.is_empty() {
-        return flag.to_vec();
+        return Some((flag.to_vec(), sources.flag.to_string()));
     }
     if let Some(list) = split_env_list(env) {
-        return list;
+        return Some((list, sources.env.to_string()));
     }
-    if let Some(list) = cfg {
-        if !list.is_empty() {
-            return list;
-        }
-    }
-    fallback
+    cfg.filter(|list| !list.is_empty()).map(|list| {
+        (
+            list,
+            format!("{} in the configuration file", sources.config_key),
+        )
+    })
 }
 
 fn pick_scalar_string(flag: Option<&str>, env: Option<&str>, cfg: Option<&str>) -> Option<String> {
@@ -199,6 +230,7 @@ fn pick_threshold(
     flag: Option<u32>,
     env: Option<&str>,
     cfg: Option<i64>,
+    command: &str,
 ) -> Result<Option<u32>, CliError> {
     if let Some(f) = flag {
         return Ok(Some(f));
@@ -210,7 +242,9 @@ fn pick_threshold(
             // rejected outright rather than wrapped.
             let n: u32 = t.parse().map_err(|_| {
                 CliError::input(format!(
-                    "verify: CARDANOWALL_CONFIRMATION_DEPTH_THRESHOLD must be a non-negative integer; got \"{e}\""
+                    "{command}: CARDANOWALL_CONFIRMATION_DEPTH_THRESHOLD must be a non-negative \
+                     integer; got \"{}\"",
+                    Foreign::from(e)
                 ))
             })?;
             return Ok(Some(n));
@@ -221,7 +255,7 @@ fn pick_threshold(
         // values beyond `u32::MAX` rather than wrapping them.
         let n = u32::try_from(c).map_err(|_| {
             CliError::input(format!(
-                "verify: config-file confirmation_depth_threshold must be a non-negative integer; got {c}"
+                "{command}: config-file confirmation_depth_threshold must be a non-negative integer; got {c}"
             ))
         })?;
         return Ok(Some(n));
@@ -235,6 +269,7 @@ fn pick_deny_hosts_replace(
     flag: bool,
     env: Option<&str>,
     cfg: Option<bool>,
+    command: &str,
 ) -> Result<bool, CliError> {
     if flag {
         return Ok(true);
@@ -246,7 +281,8 @@ fn pick_deny_hosts_replace(
                 "true" | "1" => Ok(true),
                 "false" | "0" => Ok(false),
                 _ => Err(CliError::input(format!(
-                    "verify: CARDANOWALL_DENY_HOSTS_REPLACE must be true/false/1/0; got \"{e}\""
+                    "{command}: CARDANOWALL_DENY_HOSTS_REPLACE must be true/false/1/0; got \"{}\"",
+                    Foreign::from(e)
                 ))),
             };
         }
@@ -289,106 +325,80 @@ fn pick_deny_hosts(
     effective
 }
 
-/// Validate a single gateway URL: https only, except http on loopback.
-fn validate_url(url: &str, slot: &str) -> Result<(), CliError> {
-    // Minimal scheme + host check without a URL crate: parse `scheme://host…`.
-    let lowered = url.trim();
-    let (scheme, rest) = match lowered.split_once("://") {
-        Some(parts) => parts,
-        None => {
-            return Err(CliError::input(format!(
-                "verify: {slot} URL is not a valid URL; got \"{url}\""
-            )))
-        }
-    };
-    let host = rest
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split('@')
-        .next_back()
-        .unwrap_or("");
-    // Strip a port for the loopback comparison.
-    let host_only = if host.starts_with('[') {
-        // bracketed IPv6 literal
-        host.split(']')
-            .next()
-            .map(|h| format!("{h}]"))
-            .unwrap_or_default()
-    } else {
-        host.rsplit_once(':').map_or(host, |(h, _)| h).to_string()
-    };
-    match scheme {
-        "https" => Ok(()),
-        "http" => {
-            let is_loopback = matches!(
-                host_only.as_str(),
-                "localhost" | "127.0.0.1" | "::1" | "[::1]"
-            );
-            if is_loopback {
-                Ok(())
-            } else {
-                Err(CliError::input(format!(
-                    "verify: {slot} URL must use https (http is only permitted for localhost); got \"{url}\""
-                )))
-            }
-        }
-        _ => Err(CliError::input(format!(
-            "verify: {slot} URL must be https (or http on localhost); got \"{url}\""
-        ))),
-    }
+/// Check every address of a chain and return them in their one spelling.
+/// `source` names where the chain came from, for the error text.
+fn checked_chain(chain: Vec<String>, source: &str, command: &str) -> Result<Vec<String>, CliError> {
+    chain
+        .iter()
+        .map(|address| {
+            Endpoint::parse(address)
+                .map(|endpoint| endpoint.as_str().to_string())
+                .map_err(|e| CliError::input(format!("{command}: {source} {e}")))
+        })
+        .collect()
 }
 
-fn validate_chain(chain: &[String], slot: &str) -> Result<(), CliError> {
-    for url in chain {
-        validate_url(url, slot)?;
-    }
-    Ok(())
-}
-
-/// Resolve all gateway slots, applying precedence and validating URL shape.
+/// Resolve all gateway slots for `command`, applying precedence and checking
+/// every address.
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] (exit `4`) on an invalid URL or a malformed threshold.
+/// Returns [`CliError`] (exit `4`) on a refused address or a malformed
+/// threshold.
 pub fn resolve_gateways(
     flags: &GatewayFlags,
     env: &dyn GatewayEnv,
     config: Option<&CardanoWallConfig>,
+    command: &str,
 ) -> Result<ResolvedGateways, CliError> {
-    let cardano_gateway_chain = pick_chain(
-        &flags.gateway,
-        env.var("CARDANOWALL_CARDANO_GATEWAY").as_deref(),
-        config.and_then(|c| c.cardano_gateway.as_ref().map(|v| v.to_vec())),
-        default_cardano_chain(),
-    );
-    validate_chain(&cardano_gateway_chain, "--cardano-gateway")?;
-
-    let arweave_gateway_chain = pick_chain(
-        &flags.arweave_gateway,
-        env.var("CARDANOWALL_ARWEAVE_GATEWAY").as_deref(),
-        config.and_then(|c| c.arweave_gateway.as_ref().map(|v| v.to_vec())),
-        default_arweave_chain(),
-    );
-    validate_chain(&arweave_gateway_chain, "--arweave-gateway")?;
-
-    let ipfs_gateway_chain = {
-        let from_flag = &flags.ipfs_gateway;
-        let from_env = split_env_list(env.var("CARDANOWALL_IPFS_GATEWAY").as_deref());
-        let from_cfg = config.and_then(|c| c.ipfs_gateway.as_ref().map(|v| v.to_vec()));
-        let chain = if !from_flag.is_empty() {
-            Some(from_flag.clone())
-        } else if let Some(list) = from_env {
-            Some(list)
-        } else {
-            from_cfg.filter(|l| !l.is_empty())
-        };
-        if let Some(ref c) = chain {
-            validate_chain(c, "--ipfs-gateway")?;
-        }
-        chain
+    let chain = |sources: ChainSources,
+                 flag: &[String],
+                 cfg: Option<Vec<String>>|
+     -> Result<Option<Vec<String>>, CliError> {
+        pick_chain(&sources, flag, env.var(sources.env).as_deref(), cfg)
+            .map(|(chain, source)| checked_chain(chain, &source, command))
+            .transpose()
     };
 
+    let cardano_gateway_chain = chain(
+        ChainSources {
+            flag: "--cardano-gateway",
+            env: "CARDANOWALL_CARDANO_GATEWAY",
+            config_key: "cardano_gateway",
+        },
+        &flags.gateway,
+        config.and_then(|c| c.cardano_gateway.as_ref().map(|v| v.to_vec())),
+    )?;
+
+    let arweave_gateway_chain = chain(
+        ChainSources {
+            flag: "--arweave-gateway",
+            env: "CARDANOWALL_ARWEAVE_GATEWAY",
+            config_key: "arweave_gateway",
+        },
+        &flags.arweave_gateway,
+        config.and_then(|c| c.arweave_gateway.as_ref().map(|v| v.to_vec())),
+    )?
+    .unwrap_or_else(default_arweave_chain);
+
+    let ipfs_gateway_chain = chain(
+        ChainSources {
+            flag: "--ipfs-gateway",
+            env: "CARDANOWALL_IPFS_GATEWAY",
+            config_key: "ipfs_gateway",
+        },
+        &flags.ipfs_gateway,
+        config.and_then(|c| c.ipfs_gateway.as_ref().map(|v| v.to_vec())),
+    )?;
+
+    // A project id on the command line is as visible as a seed there.
+    if flags.blockfrost.as_deref().is_some_and(|id| !id.is_empty()) {
+        env.warn(&argv_warning(
+            "--blockfrost",
+            "the CARDANOWALL_BLOCKFROST_PROJECT_ID environment variable or \
+             blockfrost_project_id in the configuration file",
+        ));
+    }
     let blockfrost_project_id = pick_scalar_string(
         flags.blockfrost.as_deref(),
         env.var("CARDANOWALL_BLOCKFROST_PROJECT_ID").as_deref(),
@@ -400,12 +410,14 @@ pub fn resolve_gateways(
         env.var("CARDANOWALL_CONFIRMATION_DEPTH_THRESHOLD")
             .as_deref(),
         config.and_then(|c| c.confirmation_depth_threshold),
+        command,
     )?;
 
     let deny_hosts_replace = pick_deny_hosts_replace(
         flags.deny_hosts_replace,
         env.var("CARDANOWALL_DENY_HOSTS_REPLACE").as_deref(),
         config.and_then(|c| c.deny_hosts_replace),
+        command,
     )?;
     let deny_hosts = pick_deny_hosts(
         &flags.deny_host,
@@ -428,27 +440,37 @@ pub fn resolve_gateways(
 mod tests {
     use super::*;
     use crate::config::read_config_file::StringOrList;
+    use std::cell::RefCell;
     use std::collections::HashMap;
 
-    struct FakeEnv(HashMap<String, String>);
+    struct FakeEnv {
+        vars: HashMap<String, String>,
+        warnings: RefCell<Vec<String>>,
+    }
     impl GatewayEnv for FakeEnv {
         fn var(&self, key: &str) -> Option<String> {
-            self.0.get(key).cloned()
+            self.vars.get(key).cloned()
+        }
+        fn warn(&self, message: &str) {
+            self.warnings.borrow_mut().push(message.to_string());
         }
     }
     fn env(pairs: &[(&str, &str)]) -> FakeEnv {
-        FakeEnv(
-            pairs
+        FakeEnv {
+            vars: pairs
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
-        )
+            warnings: RefCell::new(Vec::new()),
+        }
     }
 
     #[test]
-    fn falls_back_to_koios_default() {
-        let out = resolve_gateways(&GatewayFlags::default(), &env(&[]), None).unwrap();
-        assert_eq!(out.cardano_gateway_chain, vec![KOIOS_MAINNET_URL]);
+    fn no_explorer_named_anywhere_leaves_the_choice_to_the_verifier() {
+        // The public explorer depends on the network of the run, which this
+        // layer does not know: it must not pick one.
+        let out = resolve_gateways(&GatewayFlags::default(), &env(&[]), None, "verify").unwrap();
+        assert_eq!(out.cardano_gateway_chain, None);
     }
 
     #[test]
@@ -465,9 +487,13 @@ mod tests {
             &flags,
             &env(&[("CARDANOWALL_CARDANO_GATEWAY", "https://env.example")]),
             Some(&cfg),
+            "verify",
         )
         .unwrap();
-        assert_eq!(out.cardano_gateway_chain, vec!["https://flag-1.example"]);
+        assert_eq!(
+            out.cardano_gateway_chain,
+            Some(vec!["https://flag-1.example".to_string()])
+        );
     }
 
     #[test]
@@ -479,33 +505,91 @@ mod tests {
                 "https://a.example,https://b.example",
             )]),
             None,
+            "verify",
         )
         .unwrap();
         assert_eq!(
             out.cardano_gateway_chain,
-            vec!["https://a.example", "https://b.example"]
+            Some(vec![
+                "https://a.example".to_string(),
+                "https://b.example".to_string()
+            ])
         );
     }
 
     #[test]
-    fn rejects_non_https_non_loopback() {
+    fn an_address_from_any_source_is_checked_and_the_error_names_that_source() {
+        let cfg = CardanoWallConfig {
+            ipfs_gateway: Some(StringOrList::One("http://ipfs.lan:8080".to_string())),
+            ..CardanoWallConfig::default()
+        };
+        let from_config =
+            resolve_gateways(&GatewayFlags::default(), &env(&[]), Some(&cfg), "verify")
+                .unwrap_err();
+        assert_eq!(from_config.code, 4);
+        assert!(from_config.message.contains("ipfs_gateway"));
+
+        let from_env = resolve_gateways(
+            &GatewayFlags::default(),
+            &env(&[("CARDANOWALL_ARWEAVE_GATEWAY", "https://user:pw@ar.example")]),
+            None,
+            "inbox decrypt",
+        )
+        .unwrap_err();
+        assert_eq!(from_env.code, 4);
+        assert!(from_env.message.starts_with("inbox decrypt: "));
+        assert!(from_env.message.contains("CARDANOWALL_ARWEAVE_GATEWAY"));
+        assert!(!from_env.message.contains("pw"));
+
         let flags = GatewayFlags {
             gateway: vec!["http://evil.example".to_string()],
             ..GatewayFlags::default()
         };
+        let from_flag = resolve_gateways(&flags, &env(&[]), None, "verify").unwrap_err();
+        assert_eq!(from_flag.code, 4);
+        assert!(from_flag.message.contains("--cardano-gateway"));
+    }
+
+    #[test]
+    fn a_chain_is_handed_on_in_the_checked_spelling() {
+        let flags = GatewayFlags {
+            gateway: vec![
+                "http://localhost:8080/api/".to_string(),
+                "HTTPS://Koios.Example/api/v1".to_string(),
+            ],
+            ..GatewayFlags::default()
+        };
+        let out = resolve_gateways(&flags, &env(&[]), None, "verify").unwrap();
         assert_eq!(
-            resolve_gateways(&flags, &env(&[]), None).unwrap_err().code,
-            4
+            out.cardano_gateway_chain,
+            Some(vec![
+                "http://localhost:8080/api".to_string(),
+                "https://koios.example/api/v1".to_string()
+            ])
         );
     }
 
     #[test]
-    fn allows_http_loopback() {
+    fn a_blockfrost_id_on_the_command_line_is_warned_about_without_repeating_it() {
         let flags = GatewayFlags {
-            gateway: vec!["http://localhost:8080/api".to_string()],
+            blockfrost: Some("mainnetSECRETprojectid".to_string()),
             ..GatewayFlags::default()
         };
-        assert!(resolve_gateways(&flags, &env(&[]), None).is_ok());
+        let argv_env = env(&[]);
+        resolve_gateways(&flags, &argv_env, None, "verify").unwrap();
+        let warnings = argv_env.warnings.borrow();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("--blockfrost"));
+        assert!(!warnings[0].contains("mainnetSECRETprojectid"));
+
+        // The same id from the environment is not on the command line.
+        let quiet_env = env(&[(
+            "CARDANOWALL_BLOCKFROST_PROJECT_ID",
+            "mainnetSECRETprojectid",
+        )]);
+        let out = resolve_gateways(&GatewayFlags::default(), &quiet_env, None, "verify").unwrap();
+        assert!(out.blockfrost_project_id.is_some());
+        assert!(quiet_env.warnings.borrow().is_empty());
     }
 
     #[test]
@@ -514,6 +598,7 @@ mod tests {
             &GatewayFlags::default(),
             &env(&[("CARDANOWALL_CONFIRMATION_DEPTH_THRESHOLD", "4294967295")]),
             None,
+            "verify",
         )
         .unwrap();
         assert_eq!(max.confirmation_depth_threshold, Some(u32::MAX));
@@ -523,6 +608,7 @@ mod tests {
                 &GatewayFlags::default(),
                 &env(&[("CARDANOWALL_CONFIRMATION_DEPTH_THRESHOLD", bad)]),
                 None,
+                "verify",
             )
             .unwrap_err();
             assert_eq!(err.code, 4, "env threshold {bad:?} must be an input error");
@@ -539,26 +625,20 @@ mod tests {
             &GatewayFlags::default(),
             &env(&[]),
             Some(&cfg(i64::from(u32::MAX))),
+            "verify",
         )
         .unwrap();
         assert_eq!(max.confirmation_depth_threshold, Some(u32::MAX));
         for bad in [-1i64, 4_294_967_296, 4_294_967_297] {
-            let err =
-                resolve_gateways(&GatewayFlags::default(), &env(&[]), Some(&cfg(bad))).unwrap_err();
+            let err = resolve_gateways(
+                &GatewayFlags::default(),
+                &env(&[]),
+                Some(&cfg(bad)),
+                "verify",
+            )
+            .unwrap_err();
             assert_eq!(err.code, 4, "config threshold {bad} must be an input error");
         }
-    }
-
-    #[test]
-    fn rejects_unparseable_url() {
-        let flags = GatewayFlags {
-            gateway: vec!["not-a-url".to_string()],
-            ..GatewayFlags::default()
-        };
-        assert_eq!(
-            resolve_gateways(&flags, &env(&[]), None).unwrap_err().code,
-            4
-        );
     }
 
     fn defaults() -> Vec<String> {
@@ -570,7 +650,7 @@ mod tests {
 
     #[test]
     fn deny_hosts_default_to_the_built_in_list() {
-        let out = resolve_gateways(&GatewayFlags::default(), &env(&[]), None).unwrap();
+        let out = resolve_gateways(&GatewayFlags::default(), &env(&[]), None, "verify").unwrap();
         assert_eq!(out.deny_hosts, defaults());
     }
 
@@ -581,7 +661,7 @@ mod tests {
             deny_host: vec!["metadata.internal".to_string()],
             ..GatewayFlags::default()
         };
-        let out = resolve_gateways(&flags, &env(&[]), None).unwrap();
+        let out = resolve_gateways(&flags, &env(&[]), None, "verify").unwrap();
         let mut expected = defaults();
         expected.push("metadata.internal".to_string());
         assert_eq!(out.deny_hosts, expected);
@@ -591,6 +671,7 @@ mod tests {
             &GatewayFlags::default(),
             &env(&[("CARDANOWALL_DENY_HOST", "a.example, b.example")]),
             None,
+            "verify",
         )
         .unwrap();
         let mut expected = defaults();
@@ -602,7 +683,8 @@ mod tests {
             deny_host: Some(vec!["c.example".to_string()]),
             ..CardanoWallConfig::default()
         };
-        let out = resolve_gateways(&GatewayFlags::default(), &env(&[]), Some(&cfg)).unwrap();
+        let out =
+            resolve_gateways(&GatewayFlags::default(), &env(&[]), Some(&cfg), "verify").unwrap();
         let mut expected = defaults();
         expected.push("c.example".to_string());
         assert_eq!(out.deny_hosts, expected);
@@ -619,7 +701,7 @@ mod tests {
             ],
             ..GatewayFlags::default()
         };
-        let out = resolve_gateways(&flags, &env(&[]), None).unwrap();
+        let out = resolve_gateways(&flags, &env(&[]), None, "verify").unwrap();
         let mut expected = defaults();
         expected.push("x.example".to_string());
         assert_eq!(out.deny_hosts, expected);
@@ -642,6 +724,7 @@ mod tests {
             &flags,
             &env(&[("CARDANOWALL_DENY_HOST", "env.example")]),
             Some(&cfg),
+            "verify",
         )
         .unwrap();
         let mut expected = defaults();
@@ -656,7 +739,7 @@ mod tests {
             deny_hosts_replace: true,
             ..GatewayFlags::default()
         };
-        let out = resolve_gateways(&flags, &env(&[]), None).unwrap();
+        let out = resolve_gateways(&flags, &env(&[]), None, "verify").unwrap();
         assert_eq!(out.deny_hosts, vec!["only.example".to_string()]);
     }
 
@@ -666,7 +749,7 @@ mod tests {
             deny_hosts_replace: true,
             ..GatewayFlags::default()
         };
-        let out = resolve_gateways(&flags, &env(&[]), None).unwrap();
+        let out = resolve_gateways(&flags, &env(&[]), None, "verify").unwrap();
         assert!(out.deny_hosts.is_empty());
     }
 
@@ -681,6 +764,7 @@ mod tests {
             &GatewayFlags::default(),
             &env(&[("CARDANOWALL_DENY_HOSTS_REPLACE", "true")]),
             Some(&cfg),
+            "verify",
         )
         .unwrap();
         assert_eq!(out.deny_hosts, vec!["mirror.internal".to_string()]);
@@ -691,7 +775,8 @@ mod tests {
             deny_hosts_replace: Some(true),
             ..CardanoWallConfig::default()
         };
-        let out = resolve_gateways(&GatewayFlags::default(), &env(&[]), Some(&cfg)).unwrap();
+        let out =
+            resolve_gateways(&GatewayFlags::default(), &env(&[]), Some(&cfg), "verify").unwrap();
         assert_eq!(out.deny_hosts, vec!["mirror.internal".to_string()]);
 
         // An explicit env "false" overrides a config "true".
@@ -699,6 +784,7 @@ mod tests {
             &GatewayFlags::default(),
             &env(&[("CARDANOWALL_DENY_HOSTS_REPLACE", "false")]),
             Some(&cfg),
+            "verify",
         )
         .unwrap();
         let mut expected = defaults();
@@ -713,6 +799,7 @@ mod tests {
                 &GatewayFlags::default(),
                 &env(&[("CARDANOWALL_DENY_HOSTS_REPLACE", bad)]),
                 None,
+                "verify",
             )
             .unwrap_err();
             assert_eq!(err.code, 4, "env toggle {bad:?} must be an input error");
@@ -743,6 +830,7 @@ mod tests {
             },
             &env(&[]),
             None,
+            "verify",
         )
         .unwrap();
         let rendered = format!("{resolved:?}");

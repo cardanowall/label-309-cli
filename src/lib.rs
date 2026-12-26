@@ -17,7 +17,7 @@
 //!
 //! ## Exit codes
 //!
-//! `0` valid · `1` integrity · `2` network · `3` pending · `4` CLI input error.
+//! Written once, in [`util::error::EXIT_CODES`], and printed by `--help`.
 //! Clap parse failures and `--help`/`--version` are mapped by [`run`].
 
 #![forbid(unsafe_code)]
@@ -28,6 +28,7 @@ pub mod config;
 pub mod inbox;
 pub mod output;
 pub mod secret;
+pub mod service_gateway;
 pub mod state;
 pub mod util;
 

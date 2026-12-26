@@ -30,70 +30,81 @@
 //! `submit --uri`). It does not apply to a Merkle record (2+ leaves), which
 //! binds its leaves-list URI via `--publish full-tree` instead.
 //!
+//! ## What is selected
+//!
+//! `--paths` never selects what this program writes: the manifest, the
+//! receipt and everything in the certificates directory of this run, and in
+//! the current directory a record kept while its publish is unanswered and a
+//! resume file of `seal` under its default name. The last two are recognised
+//! by name and content together, so a file that only carries such a name is
+//! hashed like any other. A wildcard leaves these files out and a note on
+//! stderr says so; naming one literally ends the run with exit `2`.
+//!
+//! Symbolic links are neither followed nor hashed: a pattern that names a
+//! link is refused, and links a wildcard meets are left out with a note.
+//!
 //! ## Determinism and re-runs
 //!
 //! The manifest and the Merkle root are pure functions of the selected file
 //! bytes: two runs over identical trees produce byte-identical manifests and
-//! the same root. In the default `--idempotency-key auto` mode no
-//! Idempotency-Key header is sent — the gateway's key contract hashes the
-//! whole request body, which carries a fresh `quote_id` every run, so any
-//! fixed key would conflict on re-run. Safe re-runs come from the gateway's
-//! dedup of byte-identical records instead: a CI retry never double-anchors
-//! or double-debits, and the second run reports the first run's record
-//! (`replayed`). An explicit `--idempotency-key` is forwarded verbatim under
-//! the strict contract (same key ⇒ byte-identical body, else 409).
+//! the same root. Running again is safe because the gateway recognises
+//! byte-identical record bytes: a CI retry never anchors or charges twice,
+//! and the second run reports the first run's record (`replayed`).
 //!
-//! ## Exit codes
-//!
-//! `0` anchored (target reached) · `1` gateway rejection, terminal publish
-//! failure, or a quote above `--max-usd` (the price-cap refusal) · `2`
-//! network / IO failure · `3` `--timeout` elapsed while waiting (the publish
-//! continues server-side; the receipt and outputs are still written) · `4`
-//! CLI input error.
+//! The order of a publish (outputs, permission, quote, price checks, upload,
+//! publish, wait, outcome) is that of [`crate::commands::payment`]. A wait
+//! that does not reach its target still writes the receipt and prints the
+//! outcome: the publish continues on the gateway.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{BufRead, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use cardanowall::certificate::{
-    build_inclusion_certificate, CertificateAnchor, CertificateMerkle, CertificateTarget,
+    build_inclusion_certificate, verify_inclusion_certificate, CertificateAnchor,
+    CertificateMerkle, CertificateTarget,
 };
-use cardanowall::client::{
-    Label309Client, Label309ClientConfig, PoeNamespace, PoeStatusSnapshot, PublishInput,
-    PublishResponse, QuoteInput, QuoteResponse, ResumableSource, ResumableUploadInput, Signer,
-};
+use cardanowall::client::Signer;
 use cardanowall::estimate::{MerkleShape, RecordShape};
 use cardanowall::hash::sha256;
 use cardanowall::merkle::{encode_leaves_list, merkle_root, MERKLE_ALG_ID};
 use cardanowall::poe_standard::{ItemEntry, MerkleCommit, PoeRecord};
 use clap::Args;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
-use crate::commands::certificate::NetworkArg;
-use crate::commands::publish_common::{
-    arweave_uri_placeholder, cohash_content, content_upload_idempotency_key,
-    encode_record_with_signer, enforce_max_usd, map_client_error, map_upload_error,
-    parse_supersedes, refresh_quote_if_stale, resolve_content_hash_algs, resolve_optional_signer,
-    resolve_required_gateway, validate_content_uris, wait_for_poe_target, ContentHashAlg,
-    GatewayArgs, ItemHashesMap, WaitOutcome, WaitTargetArg, LEAVES_LIST_UPLOAD_ROLE,
+use crate::commands::payment::{
+    is_kept_record, outcome_line, receipt_text, record_file_location, Content, Order, PaymentArgs,
+    PlainRecord, Published, Report, Terms, DEFAULT_WAIT_SECONDS,
 };
-use crate::secret::{SecretArgs, SystemSecretEnv};
+use crate::commands::publish_common::{
+    arweave_uri_placeholder, cohash_content, encode_record_with_signer, parse_supersedes,
+    resolve_content_hash_algs, resolve_optional_signer, validate_content_uris, ContentHashAlg,
+    ItemHashesMap, WaitTargetArg,
+};
+use crate::commands::seal_resume::is_default_resume_file;
+use crate::commands::verifier_options::NetworkArg;
+use crate::errln;
+use crate::output::Foreign;
+use crate::secret::{SecretArgs, SecretKind, SystemSecretEnv};
+use crate::service_gateway::{self, GatewayOptions};
+use crate::util::files::{
+    inputs_named_by, is_numbered_name, read_bounded, sha256_file, write_file, Access, InputFile,
+    OutputLocation, LARGE_INPUT_BYTES,
+};
 use crate::util::rfc3339::rfc3339_to_epoch_seconds;
-use crate::util::{bytes_to_hex, format_usd_micros, parse_usd_to_micros, CliError};
+use crate::util::{bytes_to_hex, format_usd_micros, CliError};
 
 /// The manifest format literal.
 const MANIFEST_FORMAT: &str = "label-309-poe-manifest-v1";
 /// The receipt format literal.
 const RECEIPT_FORMAT: &str = "label-309-attest-receipt-v1";
-/// The storage backend the full-tree leaves-list uploads to.
-const STORAGE_TARGET_ARWEAVE: &str = "arweave";
 
 /// Arguments for `cardanowall attest`.
 ///
-/// `seed` (the raw argv identity seed) and `api_key` (the bearer token) are
-/// secret material, so `Debug` is hand-written to redact both.
+/// `seed` (the raw argv identity seed) is secret material, so `Debug` is
+/// hand-written to redact it; the gateway options redact the API key.
 #[derive(Args)]
 pub struct AttestArgs {
     /// files mode: a literal path or glob pattern (repeatable). The selection
@@ -144,41 +155,19 @@ pub struct AttestArgs {
     /// read the seed from stdin (also `--seed -`).
     #[arg(long = "seed-stdin")]
     pub seed_stdin: bool,
-    /// opaque bearer API key (or env CARDANOWALL_API_KEY, or the active
-    /// gateway profile). Required.
-    #[arg(long = "api-key")]
-    pub api_key: Option<String>,
-    /// target Label 309 gateway base URL incl. the version segment, e.g.
-    /// `https://cardanowall.com/api/v1` (or env CARDANOWALL_BASE_URL, or the
-    /// active gateway profile). Required.
-    #[arg(long = "base-url")]
-    pub base_url: Option<String>,
-    /// use this saved gateway profile (overrides the config default_gateway).
-    #[arg(long = "gateway-profile")]
-    pub gateway_profile: Option<String>,
-    /// idempotency key. 'auto' (default) sends NO Idempotency-Key header —
-    /// safe re-runs come from the gateway's dedup of byte-identical records
-    /// instead (the gateway's key contract hashes the whole request body,
-    /// which carries a fresh quote_id every run). Any other value is sent
-    /// verbatim under that strict contract: reusing it requires a
-    /// byte-identical request body, otherwise the publish is rejected (409).
-    #[arg(
-        long = "idempotency-key",
-        default_value = "auto",
-        value_name = "auto|KEY"
-    )]
-    pub idempotency_key: String,
+    /// the gateway to publish through, and its API key.
+    #[command(flatten)]
+    pub gateway: GatewayOptions,
     /// lifecycle state to wait for before exiting.
     #[arg(long = "wait", value_enum, default_value_t = WaitTargetArg::Confirmed)]
     pub wait: WaitTargetArg,
     /// wait deadline in seconds. On expiry the outputs are still written and
-    /// the process exits 3 (pending) — the publish continues on the gateway.
-    #[arg(long = "timeout", default_value_t = 600, value_name = "SECONDS")]
+    /// the process exits 3 (pending): the publish continues on the gateway.
+    #[arg(long = "timeout", default_value_t = DEFAULT_WAIT_SECONDS, value_name = "SECONDS")]
     pub timeout: u64,
-    /// refuse to publish when the quoted price exceeds this USD amount
-    /// (e.g. '1.50'). The refusal exits 1 before any upload or publish.
-    #[arg(long = "max-usd", value_name = "USD")]
-    pub max_usd: Option<String>,
+    /// what the publish may cost, and whether it is asked about.
+    #[command(flatten)]
+    pub payment: PaymentArgs,
     /// mark this record as superseding an earlier one: the 64-hex Cardano
     /// transaction hash of the record being replaced.
     #[arg(long = "supersedes", value_name = "TX64")]
@@ -212,13 +201,10 @@ impl std::fmt::Debug for AttestArgs {
             .field("seed", &self.seed.as_ref().map(|_| "[redacted]"))
             .field("seed_file", &self.seed_file)
             .field("seed_stdin", &self.seed_stdin)
-            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
-            .field("base_url", &self.base_url)
-            .field("gateway_profile", &self.gateway_profile)
-            .field("idempotency_key", &self.idempotency_key)
+            .field("gateway", &self.gateway)
             .field("wait", &self.wait)
             .field("timeout", &self.timeout)
-            .field("max_usd", &self.max_usd)
+            .field("payment", &self.payment)
             .field("supersedes", &self.supersedes)
             .field("receipt_out", &self.receipt_out)
             .field("certificates_dir", &self.certificates_dir)
@@ -272,6 +258,16 @@ impl AttestArgs {
             stdin: self.seed_stdin,
         }
     }
+
+    /// The options that read stdin on this command line.
+    #[must_use]
+    pub fn stdin_readers(&self) -> Vec<String> {
+        self.seed_secret_args()
+            .stdin_reader(SecretKind::Seed)
+            .into_iter()
+            .chain(self.gateway.stdin_reader())
+            .collect()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -324,8 +320,10 @@ struct LeafCollection {
     /// genuinely SHA-256 of known bytes; `--leaf` pass-through digests carry
     /// no claim about how they were computed.
     leaf_alg: Option<&'static str>,
-    /// The written manifest (files mode only).
+    /// The manifest (files mode only): what the receipt says about it, and
+    /// its bytes, written once the price is agreed.
     manifest: Option<ManifestOutput>,
+    manifest_bytes: Option<Vec<u8>>,
     /// The commit shas (git mode only).
     commits: Option<Vec<ReceiptCommit>>,
     /// The lone `--paths` file, retained when the selection is a single file
@@ -443,12 +441,29 @@ fn glob_static_prefix(pattern: &str) -> PathBuf {
     }
 }
 
+/// How many levels below its static prefix a glob pattern can reach: one for
+/// every part that is left, and no limit (`None`) once a part is `**`.
+fn glob_levels(pattern: &str) -> Option<usize> {
+    let parts = || Path::new(pattern).components();
+    if parts().any(|part| part.as_os_str() == "**") {
+        return None;
+    }
+    let is_fixed = |part: &Component<'_>| !contains_glob_meta(&part.as_os_str().to_string_lossy());
+    Some(parts().skip_while(is_fixed).count())
+}
+
 /// Refuse to expand a glob over a subtree that contains a non-UTF-8 entry
 /// name. The glob engine skips such names silently (it cannot match what it
 /// cannot decode), which would drop a file from the leaf set without a trace;
 /// their presence anywhere the pattern could reach is a hard input error
 /// instead. Directory symlinks are not followed, so the scan terminates.
-fn refuse_non_utf8_under(dir: &Path) -> Result<(), CliError> {
+///
+/// `levels` says how many levels of entries below `dir` the pattern can reach
+/// ([`glob_levels`]); what lies deeper is none of its business.
+fn refuse_non_utf8_under(dir: &Path, levels: Option<usize>) -> Result<(), CliError> {
+    if levels == Some(0) {
+        return Ok(());
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         // A prefix that does not exist or cannot be listed matches nothing;
         // the glob expansion itself surfaces the error or the empty selection.
@@ -456,81 +471,341 @@ fn refuse_non_utf8_under(dir: &Path) -> Result<(), CliError> {
     };
     for entry in entries {
         let entry = entry.map_err(|e| {
-            CliError::network(format!("attest: cannot scan {}: {e}", dir.display()))
+            CliError::network(format!("attest: cannot scan {}: {e}", Foreign::path(dir)))
         })?;
         let path = entry.path();
         if entry.file_name().to_str().is_none() {
             return Err(non_utf8_path_error(&path));
         }
         let file_type = entry.file_type().map_err(|e| {
-            CliError::network(format!("attest: cannot scan {}: {e}", path.display()))
+            CliError::network(format!("attest: cannot scan {}: {e}", Foreign::path(&path)))
         })?;
         if file_type.is_dir() {
-            refuse_non_utf8_under(&path)?;
+            refuse_non_utf8_under(&path, levels.map(|levels| levels - 1))?;
         }
     }
     Ok(())
 }
 
+/// The files this program writes, which a selection never includes: hashing
+/// them would make the root depend on an earlier run.
+///
+/// A file counts only when it can be shown to be one of them: the outputs of
+/// this run by their exact paths, and what an earlier run left in the current
+/// directory by its name together with its content. A name alone proves
+/// nothing, so anybody's file that merely looks like one is hashed like any
+/// other.
+struct OwnFiles {
+    /// The manifest, as a normalized relative path.
+    manifest: String,
+    /// The receipt, as a normalized relative path.
+    receipt: Option<String>,
+    /// The certificates directory, as a normalized relative path.
+    certificates_dir: Option<String>,
+}
+
+impl OwnFiles {
+    fn of(args: &AttestArgs, cwd: Option<&Path>) -> Result<Self, CliError> {
+        let normalized = |path: &str| {
+            let path = Path::new(path);
+            // The same form the selection uses, so the two compare as text.
+            let absolute = cwd.map_or_else(|| path.to_path_buf(), |cwd| cwd.join(path));
+            normalize_rel_path(&absolute, cwd)
+        };
+        Ok(Self {
+            manifest: normalized(&args.manifest_out)?,
+            receipt: args.receipt_out.as_deref().map(normalized).transpose()?,
+            certificates_dir: args
+                .certificates_dir
+                .as_deref()
+                .map(normalized)
+                .transpose()?,
+        })
+    }
+
+    /// Which of this program's files `path` is, when it is one. `normalized`
+    /// is its path relative to the current directory.
+    fn which(&self, normalized: &str, path: &Path) -> Option<&'static str> {
+        if self.manifest == normalized {
+            return Some("the manifest of this run (--manifest-out)");
+        }
+        if self.receipt.as_deref() == Some(normalized) {
+            return Some("the receipt of this run (--receipt-out)");
+        }
+        if self
+            .certificate_index(normalized)
+            .is_some_and(|index| is_certificate_of(path, index))
+        {
+            return Some("a certificate in the directory of this run (--certificates-dir)");
+        }
+        // Both kinds below are written into the current directory itself.
+        if normalized.contains('/') {
+            return None;
+        }
+        if is_kept_record(path) {
+            return Some("a record that a publish without an answer left here");
+        }
+        if is_default_resume_file(path) {
+            return Some("the resume file of a sealed publish");
+        }
+        None
+    }
+
+    /// The leaf position whose certificate this run may write to `normalized`,
+    /// when it names one: `<position>.certificate.json` directly in the
+    /// certificates directory. The rest of that directory is the user's.
+    fn certificate_index(&self, normalized: &str) -> Option<usize> {
+        let dir = self.certificates_dir.as_deref()?;
+        let path = Path::new(normalized);
+        if path.parent() != Some(Path::new(dir)) {
+            return None;
+        }
+        let stem = path.file_name()?.to_str()?;
+        let index: usize = stem.strip_suffix(CERTIFICATE_FILE_SUFFIX)?.parse().ok()?;
+        // One name per position: `007` and `+7` are not names of this program.
+        (certificate_file_name(index) == stem).then_some(index)
+    }
+
+    /// Refuse a selected file that the certificates of this run would
+    /// overwrite: the record would then cover a file that is gone.
+    fn refuse_overwritten(&self, normalized: &str) -> Result<(), CliError> {
+        if self.certificate_index(normalized).is_none() {
+            return Ok(());
+        }
+        Err(CliError::network(format!(
+            "attest: {} is not a certificate, but carries the name of one that this run may \
+             write to --certificates-dir. Name another directory for the certificates.",
+            Foreign::from(normalized)
+        )))
+    }
+}
+
+/// What the file name of a certificate ends with, after the leaf position.
+const CERTIFICATE_FILE_SUFFIX: &str = ".certificate.json";
+
+/// The file name of the certificate for one leaf position.
+fn certificate_file_name(index: usize) -> String {
+    format!("{index}{CERTIFICATE_FILE_SUFFIX}")
+}
+
+/// Whether `path` holds the certificate of the leaf at `index`: one item, at
+/// that position, whose proof verifies. A file that merely carries the name
+/// is somebody else's file.
+fn is_certificate_of(path: &Path, index: usize) -> bool {
+    let file = read_bounded(path, LARGE_INPUT_BYTES)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    file.is_some_and(|file| {
+        let verified = verify_inclusion_certificate(&file);
+        verified.ok
+            && matches!(verified.items.as_slice(), [item] if usize::try_from(item.index) == Ok(index))
+    })
+}
+
+/// Whether `path` itself is a symbolic link.
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Whether any step of a relative path is a symbolic link.
+fn steps_through_link(mut current: PathBuf, below: &Path) -> bool {
+    below.components().any(|component| {
+        current.push(component);
+        is_link(&current)
+    })
+}
+
+/// Whether the fixed part of a pattern names a link: the path itself, or any
+/// directory on the way to it from the current directory, whether the path is
+/// written relative to that directory or in full. The directories above any
+/// other absolute path are not the user's selection, and some systems make
+/// links of them (`/tmp`, `/var`), so only the path itself counts there.
+fn names_a_link(path: &Path, cwd: Option<&Path>) -> bool {
+    if !path.is_absolute() {
+        return steps_through_link(PathBuf::new(), path);
+    }
+    match cwd.and_then(|cwd| Some((cwd, path.strip_prefix(cwd).ok()?))) {
+        Some((cwd, below)) => steps_through_link(cwd.to_path_buf(), below),
+        None => is_link(path),
+    }
+}
+
+/// Whether a path a wildcard found is a link or lies behind one: any step
+/// below `prefix`, the fixed part of the pattern.
+fn reached_through_link(path: &Path, prefix: &Path) -> bool {
+    match path.strip_prefix(prefix) {
+        Ok(below) => steps_through_link(prefix.to_path_buf(), below),
+        Err(_) if path.is_absolute() => is_link(path),
+        Err(_) => steps_through_link(PathBuf::new(), path),
+    }
+}
+
+/// One line on stderr about paths that were left out: how many, and the
+/// first three.
+fn note_left_out(what: &str, mut names: Vec<String>) {
+    if names.is_empty() {
+        return;
+    }
+    names.sort();
+    names.dedup();
+    let shown: Vec<String> = names
+        .iter()
+        .take(3)
+        .map(|name| Foreign::from(name).to_string())
+        .collect();
+    let more = if names.len() > shown.len() {
+        ", ..."
+    } else {
+        ""
+    };
+    errln!(
+        "attest: note: {} {what} left out of the selection: {}{more}",
+        names.len(),
+        shown.join(", ")
+    );
+}
+
+/// What one wildcard pattern found, from the least to the most.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Found {
+    Nothing,
+    DirectoriesOnly,
+    /// Links and files this program writes, which are never selected.
+    LeftOutOnly,
+    Files,
+}
+
+impl Found {
+    /// A pattern that selects no file is a mistake in the pattern, also when
+    /// other patterns select some: whoever wrote it believes its files are
+    /// under the root.
+    fn refuse_none(self, pattern: &str) -> Result<(), CliError> {
+        let shown = Foreign::from(pattern);
+        match self {
+            Self::Files => Ok(()),
+            Self::Nothing => Err(CliError::input(format!(
+                "attest: --paths \"{shown}\" selects no file"
+            ))),
+            Self::DirectoriesOnly => Err(CliError::input(format!(
+                "attest: --paths \"{shown}\" selects directories and no file; \"{}/*\" \
+                 selects the files inside them",
+                Foreign::from(pattern.trim_end_matches('/'))
+            ))),
+            Self::LeftOutOnly => Err(CliError::input(format!(
+                "attest: --paths \"{shown}\" selects only symbolic links and files that this \
+                 program writes, and neither is ever hashed"
+            ))),
+        }
+    }
+}
+
 /// Expand `--paths` values (literals + globs) into a deduplicated selection,
-/// byte-sorted by normalized relative path. Every key in the selection is a
+/// byte-sorted by normalized relative path. Every value selects at least one
+/// file, or it is refused, so the selection is never empty. Every key in the selection is a
 /// validated-UTF-8 normalization (never a lossy projection), so two distinct
 /// files can never collapse onto one entry.
-fn expand_paths(patterns: &[String]) -> Result<Vec<(String, PathBuf)>, CliError> {
+///
+/// The files this program writes ([`OwnFiles`]) are never selected: a
+/// wildcard leaves them out with a note, and naming one literally is refused.
+/// Symbolic links are neither followed nor hashed: a link would make the root
+/// depend on what is outside the selection, and a link to a directory can
+/// lead anywhere.
+fn expand_paths(args: &AttestArgs) -> Result<Vec<(String, PathBuf)>, CliError> {
     let cwd = std::env::current_dir().ok();
+    let own = OwnFiles::of(args, cwd.as_deref())?;
     let mut selected: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for pattern in patterns {
+    let mut own_left_out = Vec::new();
+    let mut links_left_out = Vec::new();
+    let refuse_link = |pattern: &str| {
+        CliError::input(format!(
+            "attest: --paths \"{}\" names a symbolic link; links are neither followed nor \
+             hashed. Name the file or directory it points to.",
+            Foreign::from(pattern)
+        ))
+    };
+    for pattern in &args.paths {
         if contains_glob_meta(pattern) {
-            refuse_non_utf8_under(&glob_static_prefix(pattern))?;
+            let prefix = glob_static_prefix(pattern);
+            if names_a_link(&prefix, cwd.as_deref()) {
+                return Err(refuse_link(pattern));
+            }
+            refuse_non_utf8_under(&prefix, glob_levels(pattern))?;
             let matches = glob::glob(pattern).map_err(|e| {
-                CliError::input(format!("attest: --paths pattern \"{pattern}\": {e}"))
+                CliError::input(format!(
+                    "attest: --paths pattern \"{}\": {e}",
+                    Foreign::from(pattern)
+                ))
             })?;
+            let mut found = Found::Nothing;
             for entry in matches {
                 let path = entry.map_err(|e| {
-                    CliError::network(format!("attest: --paths \"{pattern}\": {e}"))
+                    CliError::network(format!(
+                        "attest: --paths \"{}\": {}",
+                        Foreign::from(pattern),
+                        Foreign::display(&e)
+                    ))
                 })?;
-                if path.is_file() {
-                    selected.insert(normalize_rel_path(&path, cwd.as_deref())?, path);
+                if reached_through_link(&path, &prefix) {
+                    links_left_out.push(normalize_rel_path(&path, cwd.as_deref())?);
+                    found = found.max(Found::LeftOutOnly);
+                    continue;
+                }
+                if !path.is_file() {
+                    if path.is_dir() {
+                        found = found.max(Found::DirectoriesOnly);
+                    }
+                    continue;
+                }
+                let normalized = normalize_rel_path(&path, cwd.as_deref())?;
+                if own.which(&normalized, &path).is_some() {
+                    own_left_out.push(normalized);
+                    found = found.max(Found::LeftOutOnly);
+                } else {
+                    own.refuse_overwritten(&normalized)?;
+                    selected.insert(normalized, path);
+                    found = Found::Files;
                 }
             }
+            found.refuse_none(pattern)?;
         } else {
             let path = PathBuf::from(pattern);
+            if names_a_link(&path, cwd.as_deref()) {
+                return Err(refuse_link(pattern));
+            }
             if path.is_dir() {
                 return Err(CliError::input(format!(
-                    "attest: --paths \"{pattern}\" is a directory — use a glob such as \
-                     \"{pattern}/**/*\" to select the files inside it"
+                    "attest: --paths \"{pattern}\" is a directory; use a glob such as \
+                     \"{pattern}/**/*\" to select the files inside it",
+                    pattern = Foreign::from(pattern)
                 )));
             }
             if !path.is_file() {
                 return Err(CliError::input(format!(
-                    "attest: --paths \"{pattern}\": no such file"
+                    "attest: --paths \"{}\": no such file",
+                    Foreign::from(pattern)
                 )));
             }
-            selected.insert(normalize_rel_path(&path, cwd.as_deref())?, path);
+            let normalized = normalize_rel_path(&path, cwd.as_deref())?;
+            // A file named one by one is never dropped quietly: the caller
+            // would believe it is covered by the root.
+            if let Some(which) = own.which(&normalized, &path) {
+                return Err(CliError::network(format!(
+                    "attest: --paths \"{}\" is {which}. This program writes that file, and \
+                     hashing it would make the root depend on an earlier run. Leave it out \
+                     of the selection, or move it out of the way first.",
+                    Foreign::from(pattern)
+                )));
+            }
+            own.refuse_overwritten(&normalized)?;
+            selected.insert(normalized, path);
         }
     }
+    note_left_out("file(s) that this program writes were", own_left_out);
+    note_left_out(
+        "symbolic link(s) (never followed or hashed) were",
+        links_left_out,
+    );
     Ok(selected.into_iter().collect())
-}
-
-/// Stream-hash a file (never loading it wholesale), returning the SHA-256 and
-/// the byte count actually hashed.
-fn sha256_stream_file(path: &Path) -> Result<([u8; 32], u64), CliError> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| CliError::network(format!("attest: cannot read {}: {e}", path.display())))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut total: u64 = 0;
-    loop {
-        let n = file.read(&mut buf).map_err(|e| {
-            CliError::network(format!("attest: cannot read {}: {e}", path.display()))
-        })?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
-    Ok((hasher.finalize().into(), total))
 }
 
 /// Serialize the manifest to its canonical bytes (2-space-indented JSON + one
@@ -544,20 +819,20 @@ fn render_manifest(files: &[ManifestFile]) -> Vec<u8> {
     format!("{json}\n").into_bytes()
 }
 
-/// Collect the files-mode leaves: expand, hash, write the manifest, and
-/// (optionally) append the manifest hash as the final leaf.
-fn collect_path_leaves(args: &AttestArgs) -> Result<LeafCollection, CliError> {
-    let selected = expand_paths(&args.paths)?;
-    if selected.is_empty() {
-        return Err(CliError::input(
-            "attest: --paths matched no files; nothing to anchor",
-        ));
-    }
+/// Collect the files-mode leaves: hash the selection, render the manifest,
+/// and (optionally) append the manifest hash as the final leaf. The manifest
+/// is written later, once the price is agreed.
+fn collect_path_leaves(
+    args: &AttestArgs,
+    selected: &[(String, PathBuf)],
+) -> Result<LeafCollection, CliError> {
     let mut files = Vec::with_capacity(selected.len());
     let mut leaves = Vec::with_capacity(selected.len() + 1);
     let mut labels = Vec::with_capacity(selected.len() + 1);
-    for (normalized, path) in &selected {
-        let (digest, size) = sha256_stream_file(path)?;
+    for (normalized, path) in selected {
+        let (digest, size) = sha256_file(path).map_err(|e| {
+            CliError::network(format!("attest: cannot read {}: {e}", Foreign::path(path)))
+        })?;
         files.push(ManifestFile {
             path: normalized.clone(),
             size,
@@ -569,13 +844,6 @@ fn collect_path_leaves(args: &AttestArgs) -> Result<LeafCollection, CliError> {
 
     let manifest_bytes = render_manifest(&files);
     let manifest_sha = sha256(&manifest_bytes);
-    std::fs::write(&args.manifest_out, &manifest_bytes).map_err(|e| {
-        CliError::network(format!(
-            "attest: cannot write --manifest-out {}: {e}",
-            args.manifest_out
-        ))
-    })?;
-
     if args.anchor_manifest {
         leaves.push(manifest_sha);
         labels.push(Some(args.manifest_out.clone()));
@@ -596,32 +864,78 @@ fn collect_path_leaves(args: &AttestArgs) -> Result<LeafCollection, CliError> {
             sha2_256: bytes_to_hex(&manifest_sha),
             anchored: args.anchor_manifest,
         }),
+        manifest_bytes: Some(manifest_bytes),
         commits: None,
         single_source_path,
         single_source_bytes: None,
     })
 }
 
+/// A `git` invocation for reading commits.
+///
+/// It inherits none of this tool's own variables, whatever their letter case
+/// (Windows does not tell `CARDANOWALL_SEED` from `cardanowall_seed`): git
+/// runs programs its configuration names, and none of them has any business
+/// with the API key or the seed. Replacement objects are switched off, so a
+/// commit is hashed as it is stored and not as a `refs/replace` entry of the
+/// checkout would have it.
+fn git() -> Command {
+    let mut command = Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("CARDANOWALL_")
+        {
+            command.env_remove(name);
+        }
+    }
+    command.env("GIT_NO_REPLACE_OBJECTS", "1");
+    command
+}
+
+/// Run a git command to its end and return its stdout.
+///
+/// # Errors
+///
+/// Returns [`CliError`] exit `4` when git cannot be started or ends with a
+/// failure; the text carries what git wrote to stderr.
+fn git_output(args: &[&str]) -> Result<String, CliError> {
+    let shown = args.join(" ");
+    let output = git().args(args).output().map_err(|e| {
+        CliError::input(format!(
+            "attest: --commits requires git, which could not be run: {e}"
+        ))
+    })?;
+    if !output.status.success() {
+        return Err(CliError::input(format!(
+            "attest: git {} failed ({}): {}",
+            Foreign::from(&shown),
+            output.status,
+            Foreign::new(String::from_utf8_lossy(&output.stderr).trim())
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 /// Collect the git-mode leaves: `git rev-list --reverse <range>` for the
 /// order, then SHA-256 over each raw commit object's bytes via
 /// `git cat-file --batch`.
 fn collect_commit_leaves(range: &str) -> Result<LeafCollection, CliError> {
-    let rev_list = Command::new("git")
-        .args(["rev-list", "--reverse", range])
-        .output()
-        .map_err(|e| {
-            CliError::input(format!(
-                "attest: --commits requires git, which could not be run: {e}"
-            ))
-        })?;
-    if !rev_list.status.success() {
-        let stderr = String::from_utf8_lossy(&rev_list.stderr);
-        return Err(CliError::input(format!(
-            "attest: git rev-list --reverse {range} failed: {}",
-            stderr.trim()
-        )));
+    // A shallow clone holds only part of the history, so a range would select
+    // fewer commits than the repository has, and the root would differ from
+    // one taken on a full clone.
+    if git_output(&["rev-parse", "--is-shallow-repository"])?.trim() == "true" {
+        return Err(CliError::input(
+            "attest: --commits needs the full history, and this is a shallow clone. Fetch all \
+             of it first: `git fetch --unshallow`, or in CI `fetch-depth: 0` (GitHub Actions) \
+             or `GIT_DEPTH: 0` (GitLab).",
+        ));
     }
-    let shas: Vec<String> = String::from_utf8_lossy(&rev_list.stdout)
+    // What follows `--end-of-options` is a revision, also when it starts with
+    // a dash.
+    let rev_list = git_output(&["rev-list", "--reverse", "--end-of-options", range])?;
+    let shas: Vec<String> = rev_list
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -629,21 +943,30 @@ fn collect_commit_leaves(range: &str) -> Result<LeafCollection, CliError> {
         .collect();
     if shas.is_empty() {
         return Err(CliError::input(format!(
-            "attest: --commits {range} selects no commits"
+            "attest: --commits {} selects no commits",
+            Foreign::from(range)
         )));
     }
 
-    let mut child = Command::new("git")
+    let mut child = git()
         .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| {
             CliError::input(format!(
                 "attest: --commits requires git, which could not be run: {e}"
             ))
         })?;
+    // What git says on stderr is read on its own thread, so that a git that
+    // writes much of it never blocks on a full pipe.
+    let mut stderr = child.stderr.take().expect("cat-file stderr is piped");
+    let complaints = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
     // Feed the object list from a separate thread so a long list cannot
     // deadlock against git's output filling the stdout pipe.
     let mut stdin = child.stdin.take().expect("cat-file stdin is piped");
@@ -672,13 +995,14 @@ fn collect_commit_leaves(range: &str) -> Result<LeafCollection, CliError> {
             _ => {
                 return Err(CliError::input(format!(
                     "attest: git object {sha} could not be read (git said: \"{}\")",
-                    header.trim_end()
+                    Foreign::new(header.trim_end())
                 )));
             }
         };
         if object_type != "commit" {
             return Err(CliError::input(format!(
-                "attest: git object {sha} is a {object_type}, not a commit"
+                "attest: git object {sha} is a {}, not a commit",
+                Foreign::from(object_type)
             )));
         }
         let size: usize = size.parse().map_err(|_| {
@@ -703,7 +1027,15 @@ fn collect_commit_leaves(range: &str) -> Result<LeafCollection, CliError> {
         });
     }
     let _ = writer.join();
-    let _ = child.wait();
+    drop(reader);
+    let status = child.wait().map_err(read_err)?;
+    let complaints = complaints.join().unwrap_or_default();
+    if !status.success() {
+        return Err(CliError::input(format!(
+            "attest: git cat-file --batch failed ({status}): {}",
+            Foreign::new(complaints.trim())
+        )));
+    }
 
     Ok(LeafCollection {
         source: LeafSource::Commits,
@@ -711,6 +1043,7 @@ fn collect_commit_leaves(range: &str) -> Result<LeafCollection, CliError> {
         labels,
         leaf_alg: Some("sha2-256"),
         manifest: None,
+        manifest_bytes: None,
         commits: Some(commits),
         single_source_path: None,
         single_source_bytes,
@@ -740,6 +1073,7 @@ fn collect_literal_leaves(values: &[String]) -> Result<LeafCollection, CliError>
         labels,
         leaf_alg: None,
         manifest: None,
+        manifest_bytes: None,
         commits: None,
         single_source_path: None,
         single_source_bytes: None,
@@ -749,41 +1083,6 @@ fn collect_literal_leaves(values: &[String]) -> Result<LeafCollection, CliError>
 // ---------------------------------------------------------------------------
 // Publish
 // ---------------------------------------------------------------------------
-
-/// Everything the publish phase produced, feeding the receipt and the outcome.
-struct PublishedRecord {
-    record_bytes: Vec<u8>,
-    quote: QuoteResponse,
-    /// The Idempotency-Key that was sent, when one was (explicit mode only).
-    idempotency_key: Option<String>,
-    response: PublishResponse,
-    /// The Merkle root, for a `merkle[]` record.
-    root: Option<[u8; 32]>,
-    /// The leaves-list `ar://` URI, in full-tree mode.
-    ar_uri: Option<String>,
-    /// The single-leaf `items[0]` record's published `hashes` (alg-id →
-    /// digest), retained so the receipt and stdout report each digest under
-    /// the algorithm that produced it. `None` for a Merkle record, which
-    /// carries no `items[]`.
-    item_hashes: Option<Vec<(String, Vec<u8>)>>,
-}
-
-/// Resolve the Idempotency-Key to send, if any.
-///
-/// `auto` (the default) sends NO header: the gateway's Idempotency-Key
-/// contract hashes the ENTIRE request body, and every attest run consumes a
-/// fresh `quote_id`, so any fixed key would collide with a different body on
-/// re-run (409). Safe re-runs come from the gateway's dedup of byte-identical
-/// record bytes instead, which delivers exactly the wanted semantics: same
-/// record → same tx, no second debit. An explicit key is forwarded verbatim
-/// under the strict contract.
-fn resolve_idempotency_key(choice: &str) -> Option<String> {
-    if choice == "auto" {
-        None
-    } else {
-        Some(choice.to_string())
-    }
-}
 
 /// Resolve the `--uri` content-discovery mirrors for the record shape the
 /// collected leaves imply.
@@ -841,15 +1140,27 @@ fn single_leaf_item_hashes(
                 .single_source_path
                 .as_ref()
                 .expect("a single-file paths collection retains its source path");
-            // Only the co-hash case re-reads the file (the single-leaf shape is
-            // one file); the default sha2-256 path above never loads it.
-            let content = std::fs::read(path).map_err(|e| {
+            // Only the co-hash case reads the file again (the single-leaf
+            // shape is one file); the default sha2-256 path above does not.
+            let digests = crate::util::files::dual_hash_file(path).map_err(|e| {
                 CliError::network(format!(
                     "attest: cannot read {} to co-hash: {e}",
-                    path.display()
+                    Foreign::path(path)
                 ))
             })?;
-            Ok(cohash_content(&content, hash_algs))
+            // The manifest states the first digest and the record would state
+            // this one, so the two readings have to agree.
+            if digests.sha2_256 != *leaf {
+                return Err(CliError::network(format!(
+                    "attest: {} changed while the command ran: it is no longer the content that \
+                     was hashed. Nothing was published.",
+                    Foreign::path(path)
+                )));
+            }
+            Ok(hash_algs
+                .iter()
+                .map(|alg| (alg.as_str().to_string(), digests.digest(*alg).to_vec()))
+                .collect())
         }
         LeafSource::Commits => {
             if sha2_only {
@@ -864,161 +1175,27 @@ fn single_leaf_item_hashes(
     }
 }
 
-/// Publish the one-leaf shape: a plain `items[]` record carrying the item's
-/// hashes (one or more co-hash entries) plus any `--uri` content-discovery
-/// mirrors. The record is built and signed FIRST, so the quote prices its exact
-/// canonical length.
-fn publish_single_item(
-    poe: &PoeNamespace<'_>,
-    item_hashes: Vec<(String, Vec<u8>)>,
-    uris: Option<Vec<String>>,
+/// The record of a Merkle commitment over the collected leaves, with the
+/// address of its leaves list when that is stored.
+fn merkle_record(
+    root: &[u8; 32],
+    leaf_count: u64,
+    leaves_uri: Option<&str>,
     signer: Option<&dyn Signer>,
-    args: &AttestArgs,
-    max_usd_micros: Option<i128>,
     supersedes: Option<&[u8]>,
-) -> Result<PublishedRecord, CliError> {
+) -> Result<Vec<u8>, CliError> {
     let record = PoeRecord {
-        v: 1,
-        items: Some(vec![ItemEntry {
-            hashes: item_hashes.clone(),
-            uris,
-            enc: None,
-        }]),
-        supersedes: supersedes.map(<[u8]>::to_vec),
-        ..PoeRecord::default()
-    };
-    let record_bytes = encode_record_with_signer(&record, signer, "attest")?;
-    let quote = poe
-        .quote(&QuoteInput {
-            record_bytes: record_bytes.len() as u64,
-            recipient_count: 0,
-            file_bytes_total: 0,
-        })
-        .map_err(|e| map_client_error("attest", e))?;
-    enforce_max_usd("attest", max_usd_micros, &quote)?;
-    let idempotency_key = resolve_idempotency_key(&args.idempotency_key);
-    let response = poe
-        .publish(&PublishInput {
-            record: record_bytes.clone(),
-            quote_id: quote.quote_id.clone(),
-            signatures: None,
-            idempotency_key: idempotency_key.clone(),
-        })
-        .map_err(|e| map_client_error("attest", e))?;
-    Ok(PublishedRecord {
-        record_bytes,
-        quote,
-        idempotency_key,
-        response,
-        root: None,
-        ar_uri: None,
-        item_hashes: Some(item_hashes),
-    })
-}
-
-/// Publish the Merkle shape (two or more leaves).
-///
-/// Full-tree: the final `ar://` URI exists only after the upload, so the quote
-/// is priced from the exact-width upper-bound estimate (with the fixed-width
-/// Arweave URI placeholder) — guaranteed `≥` the published record, which is
-/// what the gateway requires. Root mode has no upload, so the record is final
-/// before the quote and is priced exactly.
-fn publish_merkle_batch(
-    poe: &PoeNamespace<'_>,
-    collection: &LeafCollection,
-    signer: Option<&dyn Signer>,
-    args: &AttestArgs,
-    max_usd_micros: Option<i128>,
-    supersedes: Option<&[u8]>,
-) -> Result<PublishedRecord, CliError> {
-    let root =
-        merkle_root(&collection.leaves).map_err(|e| CliError::input(format!("attest: {e}")))?;
-    let leaf_count = collection.leaves.len() as u64;
-
-    let build_record = |uris: Option<Vec<String>>| PoeRecord {
         v: 1,
         merkle: Some(vec![MerkleCommit {
             alg: MERKLE_ALG_ID.to_string(),
             root: root.to_vec(),
             leaf_count,
-            uris,
+            uris: leaves_uri.map(|uri| vec![uri.to_string()]),
         }]),
         supersedes: supersedes.map(<[u8]>::to_vec),
         ..PoeRecord::default()
     };
-
-    let (record_bytes, quote, ar_uri) = match args.publish {
-        PublishModeArg::FullTree => {
-            let leaves_list = encode_leaves_list(&collection.leaves, &root, collection.leaf_alg)
-                .map_err(|e| CliError::input(format!("attest: {e}")))?;
-            let shape = RecordShape {
-                items: vec![],
-                signed: signer.is_some(),
-                supersedes: supersedes.is_some(),
-                merkle: Some(MerkleShape {
-                    alg: MERKLE_ALG_ID.to_string(),
-                    uris: vec![arweave_uri_placeholder()],
-                }),
-            };
-            let quote_input = QuoteInput {
-                record_bytes: shape.estimate_record_bytes(),
-                recipient_count: 0,
-                file_bytes_total: leaves_list.len() as u64,
-            };
-            let quote = poe
-                .quote(&quote_input)
-                .map_err(|e| map_client_error("attest", e))?;
-            enforce_max_usd("attest", max_usd_micros, &quote)?;
-            let upload_key = content_upload_idempotency_key(LEAVES_LIST_UPLOAD_ROLE, &leaves_list);
-            let upload = poe
-                .upload_resumable(&ResumableUploadInput {
-                    target: STORAGE_TARGET_ARWEAVE.to_string(),
-                    source: ResumableSource::Bytes(leaves_list),
-                    content_type: Some("application/octet-stream".to_string()),
-                    idempotency_key: Some(upload_key),
-                    ..ResumableUploadInput::default()
-                })
-                .map_err(|e| map_upload_error("attest", e))?;
-            let record = build_record(Some(vec![upload.uri.clone()]));
-            let record_bytes = encode_record_with_signer(&record, signer, "attest")?;
-            // A large upload can outlive the quote's TTL; publish only against
-            // a live price lock, re-checking --max-usd against the new price.
-            let quote = refresh_quote_if_stale(poe, quote, &quote_input, max_usd_micros, "attest")?;
-            (record_bytes, quote, Some(upload.uri))
-        }
-        PublishModeArg::Root => {
-            let record = build_record(None);
-            let record_bytes = encode_record_with_signer(&record, signer, "attest")?;
-            let quote = poe
-                .quote(&QuoteInput {
-                    record_bytes: record_bytes.len() as u64,
-                    recipient_count: 0,
-                    file_bytes_total: 0,
-                })
-                .map_err(|e| map_client_error("attest", e))?;
-            enforce_max_usd("attest", max_usd_micros, &quote)?;
-            (record_bytes, quote, None)
-        }
-    };
-
-    let idempotency_key = resolve_idempotency_key(&args.idempotency_key);
-    let response = poe
-        .publish(&PublishInput {
-            record: record_bytes.clone(),
-            quote_id: quote.quote_id.clone(),
-            signatures: None,
-            idempotency_key: idempotency_key.clone(),
-        })
-        .map_err(|e| map_client_error("attest", e))?;
-    Ok(PublishedRecord {
-        record_bytes,
-        quote,
-        idempotency_key,
-        response,
-        root: Some(root),
-        ar_uri,
-        item_hashes: None,
-    })
+    encode_record_with_signer(&record, signer, "attest")
 }
 
 // ---------------------------------------------------------------------------
@@ -1027,31 +1204,36 @@ fn publish_merkle_batch(
 
 /// Build one inclusion certificate per leaf into `dir` (named
 /// `<index>.certificate.json`, index = leaf position), anchored on the
-/// confirmed snapshot. Each file is a complete, standalone certificate that
+/// confirmed record. Each file is a complete, standalone certificate that
 /// `certificate verify` re-verifies offline.
 fn write_certificates(
     dir: &str,
     collection: &LeafCollection,
     root: [u8; 32],
-    ar_uri: Option<&String>,
-    snapshot: &PoeStatusSnapshot,
+    published: &Published,
     network: NetworkArg,
 ) -> Result<usize, CliError> {
-    let tx_hash = snapshot.tx_hash.as_deref().ok_or_else(|| {
+    let wait = published.wait.as_ref();
+    let tx_hash = published.tx_hash.as_deref().ok_or_else(|| {
         CliError::network(
-            "attest: the confirmed snapshot carries no tx_hash; cannot build certificates",
+            "attest: the confirmed record carries no tx_hash; cannot build certificates",
         )
     })?;
-    let block_time_iso = snapshot.block_time.as_deref().ok_or_else(|| {
-        CliError::network(
-            "attest: the confirmed snapshot carries no block_time; cannot build certificates",
-        )
-    })?;
-    let block_time = rfc3339_to_epoch_seconds(block_time_iso).map_err(|e| {
-        CliError::network(format!(
-            "attest: cannot parse the snapshot block_time \"{block_time_iso}\": {e}"
-        ))
-    })?;
+    let block_time_iso = wait
+        .and_then(|wait| wait.block_time.as_deref())
+        .ok_or_else(|| {
+            CliError::network(
+                "attest: the confirmed record carries no block_time; cannot build certificates",
+            )
+        })?;
+    let block_time = rfc3339_to_epoch_seconds(block_time_iso)
+        .and_then(|seconds| u64::try_from(seconds).map_err(|_| "it is before 1970".to_string()))
+        .map_err(|e| {
+            CliError::network(format!(
+                "attest: cannot parse the block_time \"{}\" of the confirmed record: {e}",
+                Foreign::from(block_time_iso)
+            ))
+        })?;
 
     let anchor = CertificateAnchor {
         chain: "cardano".to_string(),
@@ -1059,22 +1241,23 @@ fn write_certificates(
         tx_hash: tx_hash.to_string(),
         metadata_label: 309,
         block_time,
-        block_height: snapshot.block_height.and_then(|h| i64::try_from(h).ok()),
+        block_height: wait.and_then(|wait| wait.block_height),
         slot: None,
-        confirmations_at_generation: i64::try_from(snapshot.num_confirmations).ok(),
+        confirmations_at_generation: wait.map(|wait| wait.num_confirmations),
         explorer_urls: Some(network.explorer_urls(tx_hash)),
     };
     let merkle = CertificateMerkle {
         tree_alg: MERKLE_ALG_ID.to_string(),
         root,
         tree_size: collection.leaves.len(),
-        leaves_list_uri: ar_uri.cloned(),
+        leaves_list_uri: published.uris.first().cloned(),
         leaves_list_url: None,
     };
 
     std::fs::create_dir_all(dir).map_err(|e| {
         CliError::network(format!(
-            "attest: cannot create --certificates-dir {dir}: {e}"
+            "attest: cannot create --certificates-dir {}: {e}",
+            Foreign::from(dir)
         ))
     })?;
     for (index, leaf) in collection.leaves.iter().enumerate() {
@@ -1082,14 +1265,25 @@ fn write_certificates(
             leaf: *leaf,
             leaf_alg: collection.leaf_alg.map(str::to_string),
             label: collection.labels[index].clone(),
+            // Two files with the same bytes are two leaves with one digest.
+            // The place tells them apart, so each gets its own proof.
+            index: Some(index),
         };
         let cert =
             build_inclusion_certificate(&anchor, &merkle, &collection.leaves, &[target], None)
-                .map_err(|e| CliError::input(format!("attest: certificate build failed: {e}")))?;
+                .map_err(|e| CliError::network(format!("attest: certificate build failed: {e}")))?;
         let json = serde_json::to_string_pretty(&cert).expect("certificate serialises");
-        let path = Path::new(dir).join(format!("{index}.certificate.json"));
-        std::fs::write(&path, format!("{json}\n")).map_err(|e| {
-            CliError::network(format!("attest: cannot write {}: {e}", path.display()))
+        let path = Path::new(dir).join(certificate_file_name(index));
+        write_file(
+            &path,
+            format!("{json}\n").as_bytes(),
+            Access::ProcessDefault,
+        )
+        .map_err(|e| {
+            CliError::network(format!(
+                "attest: cannot write {}: {e}",
+                Foreign::path(&path)
+            ))
         })?;
     }
     Ok(collection.leaves.len())
@@ -1180,10 +1374,6 @@ struct AttestReceipt {
     /// its price would misstate what the run cost.
     #[serde(skip_serializing_if = "Option::is_none")]
     quote: Option<ReceiptQuote>,
-    /// The Idempotency-Key that was sent (explicit mode only; the default
-    /// `auto` mode sends none and relies on byte-identical record dedup).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    idempotency_key: Option<String>,
     replayed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     manifest: Option<ManifestOutput>,
@@ -1192,18 +1382,17 @@ struct AttestReceipt {
     certificates_dir: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     certificates_written: Option<usize>,
-    balance_after_usd_micros: String,
 }
 
 /// The machine-readable stdout summary (`--json`), shaped like `submit`'s
 /// with the attest-specific fields appended.
 #[derive(Debug, Serialize)]
-struct AttestOutcome {
+struct AttestOutcome<'a> {
     mode: &'static str,
     record: &'static str,
-    id: String,
-    tx_hash: Option<String>,
-    status: String,
+    id: &'a str,
+    tx_hash: Option<&'a str>,
+    status: &'a str,
     /// The single-item record's digests as the spec's alg→digest map. Absent
     /// for a Merkle record.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1218,77 +1407,281 @@ struct AttestOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     leaf_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    ar_uri: Option<String>,
-    /// The consumed quote's total. Omitted on a replayed run (nothing was
-    /// debited; `balance_after_usd_micros` is the authoritative figure).
+    ar_uri: Option<&'a str>,
+    /// What the publish cost: what storage was charged plus what the publish
+    /// charged. Omitted on a replayed run (nothing was charged;
+    /// `balance_after_usd_micros` is the authoritative figure).
     #[serde(skip_serializing_if = "Option::is_none")]
-    price_usd_micros: Option<String>,
-    balance_after_usd_micros: String,
+    price_usd_micros: Option<&'a str>,
+    /// Absent only when the gateway answered with a record that had failed
+    /// before: that answer names no balance.
     #[serde(skip_serializing_if = "Option::is_none")]
-    idempotency_key: Option<String>,
+    balance_after_usd_micros: Option<&'a str>,
     replayed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    manifest_path: Option<String>,
+    manifest_path: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    manifest_sha2_256: Option<String>,
+    manifest_sha2_256: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    receipt_path: Option<String>,
+    receipt_path: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     certificates_written: Option<usize>,
     wait_target: &'static str,
     wait_reached: bool,
+    /// Why the record could not be followed, when that ended the wait.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_error: Option<&'a str>,
 }
 
-fn emit_outcome(outcome: &AttestOutcome, json: bool) {
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string(outcome).expect("AttestOutcome serialises")
-        );
-        return;
+/// What `attest` knows about its record besides what the gateway said.
+struct AttestReport<'a> {
+    args: &'a AttestArgs,
+    collection: LeafCollection,
+    /// The Merkle root, for a `merkle[]` record.
+    root: Option<[u8; 32]>,
+    /// The single-leaf `items[0]` record's published `hashes` (alg-id →
+    /// digest), so the receipt and stdout report each digest under the
+    /// algorithm that produced it. `None` for a Merkle record.
+    item_hashes: Option<Vec<(String, Vec<u8>)>>,
+    signer_pubkey_hex: Option<String>,
+    supersedes_hex: Option<String>,
+    gateway_base_url: String,
+    certificates_written: Option<usize>,
+}
+
+impl AttestReport<'_> {
+    /// The price the run paid: the consumed quote, unless the gateway
+    /// answered with a record it already had, which consumes none.
+    fn consumed_quote<'p>(
+        &self,
+        published: &'p Published,
+    ) -> Option<&'p cardanowall::client::QuoteResponse> {
+        published.quote.as_ref().filter(|_| !published.replayed)
     }
-    println!("ok: {}", outcome.id);
-    println!("  status:       {}", outcome.status);
-    println!(
-        "  tx_hash:      {}",
-        outcome.tx_hash.as_deref().unwrap_or("<pending>")
-    );
-    if let Some(hashes) = &outcome.item_hashes {
-        for (alg, hex) in hashes.entries() {
-            println!("  {alg}: {hex}");
+
+    fn wait_reached(published: &Published) -> bool {
+        published.wait.as_ref().is_some_and(|wait| wait.reached)
+    }
+}
+
+impl Report for AttestReport<'_> {
+    fn before_spending(&mut self) -> Result<(), CliError> {
+        let Some(bytes) = &self.collection.manifest_bytes else {
+            return Ok(());
+        };
+        write_file(
+            Path::new(&self.args.manifest_out),
+            bytes,
+            Access::ProcessDefault,
+        )
+        .map_err(|e| {
+            CliError::network(format!(
+                "attest: cannot write --manifest-out {}: {e}. Nothing was published.",
+                Foreign::from(&self.args.manifest_out)
+            ))
+        })
+    }
+
+    fn files(&mut self, published: &Published) -> Result<(), CliError> {
+        // Certificates need a confirmed anchor and a real tree.
+        let Some(dir) = &self.args.certificates_dir else {
+            return Ok(());
+        };
+        if !Self::wait_reached(published) {
+            return Ok(());
         }
+        let Some(root) = self.root else {
+            errln!(
+                "attest: note: --certificates-dir applies to Merkle records (2+ leaves); a \
+                 single-item record needs no inclusion proof: the transaction itself is the \
+                 proof"
+            );
+            self.certificates_written = Some(0);
+            return Ok(());
+        };
+        let written =
+            write_certificates(dir, &self.collection, root, published, self.args.network)?;
+        self.certificates_written = Some(written);
+        Ok(())
     }
-    if let Some(root) = &outcome.root {
-        println!("  root:         {root}");
-        println!("  leaf_count:   {}", outcome.leaf_count.unwrap_or(0));
-        if let Some(uri) = &outcome.ar_uri {
-            println!("  ar_uri:       {uri}");
-        }
+
+    fn not_written_by_a_resend(&self) -> Option<String> {
+        let receipt = self.args.receipt_out.is_some();
+        let certificates = self.args.certificates_dir.is_some() && self.root.is_some();
+        let missing = match (receipt, certificates) {
+            (false, false) => return None,
+            (true, false) => "receipt",
+            (false, true) => "certificates",
+            (true, true) => "receipt and no certificates",
+        };
+        let how = if certificates {
+            ". Once the record is confirmed, 'cardanowall certificate build' makes certificates \
+             from it"
+        } else {
+            ""
+        };
+        Some(format!("attest: that command writes no {missing}{how}."))
     }
-    if let Some(price) = &outcome.price_usd_micros {
-        println!("  price:        {}", format_usd_micros(price));
+
+    fn receipt(&self, published: &Published) -> Option<(PathBuf, String)> {
+        let path = self.args.receipt_out.as_ref()?;
+        let wait = published.wait.as_ref();
+        let receipt = AttestReceipt {
+            format: RECEIPT_FORMAT,
+            mode: self.collection.source.as_str(),
+            record_hex: bytes_to_hex(&published.record_bytes),
+            signed: self.signer_pubkey_hex.is_some(),
+            signer_ed25519: self.signer_pubkey_hex.clone(),
+            // A single-leaf record's item carries its published `hashes` map;
+            // a Merkle record has no `items[]` (its leaves are the tree).
+            // Reporting the map, not the bare leaf, keeps a non-sha2 or
+            // co-hash digest labelled by its own algorithm.
+            items: self.item_hashes.as_ref().map(|hashes| {
+                let map = ItemHashesMap::from_item_hashes(hashes);
+                vec![ReceiptItem {
+                    sha2_256: map.sha2_256(),
+                    hashes: map,
+                }]
+            }),
+            merkle: self.root.map(|root| ReceiptMerkle {
+                root: bytes_to_hex(&root),
+                leaf_count: self.collection.leaves.len() as u64,
+                publish: self.args.publish.as_str(),
+                ar_uri: published.uris.first().cloned(),
+            }),
+            commits: self.collection.commits.clone(),
+            supersedes: self.supersedes_hex.clone(),
+            poe_id: published.id.clone(),
+            tx_hash: published.tx_hash.clone(),
+            status: published.status.clone(),
+            gateway_base_url: self.gateway_base_url.clone(),
+            quote: self.consumed_quote(published).map(|quote| ReceiptQuote {
+                quote_id: quote.quote_id.clone(),
+                amount: quote.amount.clone(),
+                currency: quote.currency.clone(),
+                expires_at: quote.expires_at.clone(),
+                usd_micros: quote.usd_micros.clone(),
+                breakdown: quote.breakdown.as_ref().map(|b| ReceiptQuoteBreakdown {
+                    network_usd_micros: b.network_usd_micros.clone(),
+                    storage_usd_micros: b.storage_usd_micros.clone(),
+                    service_usd_micros: b.service_usd_micros.clone(),
+                }),
+            }),
+            replayed: published.replayed,
+            manifest: self.collection.manifest.clone(),
+            wait: ReceiptWait {
+                target: self.args.wait.as_str(),
+                reached: Self::wait_reached(published),
+                timed_out: wait.is_some_and(|wait| wait.timed_out),
+                block_height: wait.and_then(|wait| wait.block_height),
+                block_time: wait.and_then(|wait| wait.block_time.clone()),
+                num_confirmations: wait.map_or(0, |wait| wait.num_confirmations),
+            },
+            certificates_dir: self.args.certificates_dir.clone(),
+            certificates_written: self.certificates_written,
+        };
+        Some((PathBuf::from(path), receipt_text(&receipt)))
     }
-    println!(
-        "  balance:      {}",
-        format_usd_micros(&outcome.balance_after_usd_micros)
-    );
-    if outcome.replayed {
-        println!("  replayed:     true (already anchored; no new debit)");
+
+    fn json(&self, published: &Published) -> String {
+        // Both the map and the legacy field derive from the item's published
+        // `hashes`, so the sha2-256 convenience field can never carry a
+        // non-sha2 digest and is simply absent when the item has none.
+        let item_hashes = self
+            .item_hashes
+            .as_ref()
+            .map(|hashes| ItemHashesMap::from_item_hashes(hashes));
+        let item_sha2_256 = item_hashes.as_ref().and_then(ItemHashesMap::sha2_256);
+        let manifest = self.collection.manifest.as_ref();
+        outcome_line(&AttestOutcome {
+            mode: self.collection.source.as_str(),
+            record: if self.root.is_some() {
+                "merkle"
+            } else {
+                "items"
+            },
+            id: &published.id,
+            tx_hash: published.tx_hash.as_deref(),
+            status: &published.status,
+            item_hashes,
+            item_sha2_256,
+            root: self.root.map(|root| bytes_to_hex(&root)),
+            leaf_count: self.root.map(|_| self.collection.leaves.len() as u64),
+            ar_uri: published.uris.first().map(String::as_str),
+            price_usd_micros: published.price_usd_micros.as_deref(),
+            balance_after_usd_micros: published.balance_after_usd_micros.as_deref(),
+            replayed: published.replayed,
+            manifest_path: manifest.map(|m| m.path.as_str()),
+            manifest_sha2_256: manifest.map(|m| m.sha2_256.as_str()),
+            receipt_path: self.args.receipt_out.as_deref(),
+            certificates_written: self.certificates_written,
+            wait_target: self.args.wait.as_str(),
+            wait_reached: Self::wait_reached(published),
+            wait_error: published
+                .wait
+                .as_ref()
+                .and_then(|wait| wait.error.as_deref()),
+        })
     }
-    if let Some(key) = &outcome.idempotency_key {
-        println!("  idempotency:  {key}");
-    }
-    if let Some(path) = &outcome.manifest_path {
-        println!(
-            "  manifest:     {path} (sha2-256 {})",
-            outcome.manifest_sha2_256.as_deref().unwrap_or("")
+
+    fn text(&self, published: &Published) -> String {
+        let mut text = String::new();
+        let _ = writeln!(
+            text,
+            "{}: {}",
+            published.heading(),
+            Foreign::from(&published.id)
         );
-    }
-    if let Some(path) = &outcome.receipt_path {
-        println!("  receipt:      {path}");
-    }
-    if let Some(written) = outcome.certificates_written {
-        println!("  certificates: {written}");
+        let _ = writeln!(text, "  status:       {}", Foreign::from(&published.status));
+        let _ = writeln!(
+            text,
+            "  tx_hash:      {}",
+            Foreign::new(published.tx_hash.as_deref().unwrap_or("<pending>"))
+        );
+        if let Some(hashes) = &self.item_hashes {
+            for (alg, hex) in ItemHashesMap::from_item_hashes(hashes).entries() {
+                let _ = writeln!(text, "  {alg}: {hex}");
+            }
+        }
+        if let Some(root) = &self.root {
+            let _ = writeln!(text, "  root:         {}", bytes_to_hex(root));
+            let _ = writeln!(text, "  leaf_count:   {}", self.collection.leaves.len());
+            if let Some(uri) = published.uris.first() {
+                let _ = writeln!(text, "  ar_uri:       {}", Foreign::from(uri));
+            }
+        }
+        if let Some(price) = &published.price_usd_micros {
+            let _ = writeln!(
+                text,
+                "  price:        {}",
+                Foreign::new(format_usd_micros(price))
+            );
+        }
+        if let Some(balance) = &published.balance_after_usd_micros {
+            let _ = writeln!(
+                text,
+                "  balance:      {}",
+                Foreign::new(format_usd_micros(balance))
+            );
+        }
+        if published.replayed {
+            text.push_str("  replayed:     true (the gateway had this record; no new charge)\n");
+        }
+        if let Some(manifest) = &self.collection.manifest {
+            let _ = writeln!(
+                text,
+                "  manifest:     {} (sha2-256 {})",
+                Foreign::from(&manifest.path),
+                manifest.sha2_256
+            );
+        }
+        if let Some(path) = &self.args.receipt_out {
+            let _ = writeln!(text, "  receipt:      {}", Foreign::from(path));
+        }
+        if let Some(written) = self.certificates_written {
+            let _ = writeln!(text, "  certificates: {written}");
+        }
+        text
     }
 }
 
@@ -1314,72 +1707,53 @@ pub fn run(args: AttestArgs) -> Result<(), CliError> {
              confirmed block)",
         ));
     }
-    if args.timeout == 0 {
-        return Err(CliError::input("attest: --timeout must be positive"));
-    }
-    if args.idempotency_key.is_empty() {
-        return Err(CliError::input(
-            "attest: --idempotency-key must be 'auto' or a non-empty key",
-        ));
-    }
-    let max_usd_micros = args
-        .max_usd
-        .as_deref()
-        .map(|text| {
-            parse_usd_to_micros(text)
-                .map_err(|e| CliError::input(format!("attest: --max-usd: {e}")))
-        })
-        .transpose()?;
     let supersedes = args
         .supersedes
         .as_deref()
         .map(|value| parse_supersedes(value, "attest"))
         .transpose()?;
     let hash_algs = resolve_content_hash_algs(&args.hash_alg, "attest")?;
+    // A mistake in a pattern is found before a secret is read, and before
+    // anything is hashed.
+    let selected = match source {
+        LeafSource::Paths => expand_paths(&args)?,
+        LeafSource::Commits | LeafSource::Leaves => Vec::new(),
+    };
 
-    let gateway = resolve_required_gateway(
-        GatewayArgs {
-            base_url: args.base_url.as_deref(),
-            api_key: args.api_key.as_deref(),
-            gateway_profile: args.gateway_profile.as_deref(),
-        },
-        "attest",
-        &SystemSecretEnv,
-    )?;
+    let gateway = service_gateway::resolve(&args.gateway, "attest", &SystemSecretEnv)?;
     let signer = resolve_optional_signer(&args.seed_secret_args(), "attest", &SystemSecretEnv)?;
     let signer_ref: Option<&dyn Signer> = signer.as_ref().map(|s| s as &dyn Signer);
-    let signer_pubkey_hex = signer.as_ref().map(|s| bytes_to_hex(&s.signer_pubkey()));
+    let supersedes_ref = supersedes.as_deref();
 
     let collection = match source {
-        LeafSource::Paths => collect_path_leaves(&args)?,
+        LeafSource::Paths => collect_path_leaves(&args, &selected)?,
         LeafSource::Commits => collect_commit_leaves(args.commits.as_deref().unwrap())?,
         LeafSource::Leaves => collect_literal_leaves(&args.leaves)?,
     };
 
-    let gateway_base_url = gateway.base_url.clone();
-    let client = Label309Client::new(Label309ClientConfig {
-        api_key: gateway.api_key,
-        base_url: Some(gateway.base_url),
-    })
-    .map_err(|e| CliError::input(format!("attest: {e}")))?;
-    let poe = client.poe();
-
     // `--uri` mirrors bind to the single-leaf items[] record only; the decision
-    // (validate + thread, or reject on a Merkle record) is settled up front so
-    // it fires before either publish path.
+    // (validate + thread, or reject on a Merkle record) is settled up front.
     let item_uris = resolve_item_uris(&args.uri, collection.leaves.len())?;
 
-    let published = if collection.leaves.len() == 1 {
-        let item_hashes = single_leaf_item_hashes(&collection, &hash_algs)?;
-        publish_single_item(
-            &poe,
-            item_hashes,
-            item_uris,
-            signer_ref,
-            &args,
-            max_usd_micros,
-            supersedes.as_deref(),
-        )?
+    let mut root = None;
+    let mut item_hashes = None;
+    let plan = if collection.leaves.len() == 1 {
+        // One leaf: a plain `items[]` record carrying the item's hashes and
+        // any `--uri` mirrors. It is final now, so the quote prices its exact
+        // length.
+        let hashes = single_leaf_item_hashes(&collection, &hash_algs)?;
+        let record = PoeRecord {
+            v: 1,
+            items: Some(vec![ItemEntry {
+                hashes: hashes.clone(),
+                uris: item_uris,
+                enc: None,
+            }]),
+            supersedes: supersedes.clone(),
+            ..PoeRecord::default()
+        };
+        item_hashes = Some(hashes);
+        PlainRecord::Final(encode_record_with_signer(&record, signer_ref, "attest")?)
     } else {
         // The Merkle registry is rfc9162-sha256 only, so a Merkle commitment's
         // leaves are always sha2-256; a --hash-alg naming anything else is
@@ -1390,204 +1764,113 @@ pub fn run(args: AttestArgs) -> Result<(), CliError> {
                  cannot select another algorithm here",
             ));
         }
-        publish_merkle_batch(
-            &poe,
-            &collection,
-            signer_ref,
-            &args,
-            max_usd_micros,
-            supersedes.as_deref(),
-        )?
-    };
-
-    // Follow the lifecycle stream. A terminal failure or a stream rejection
-    // errors out here; a timeout falls through so every output still lands.
-    let wait_result = wait_for_poe_target(
-        &client,
-        &published.response.id,
-        args.wait,
-        args.timeout,
-        "attest",
-    )?;
-    let (wait_snapshot, timed_out) = match wait_result {
-        WaitOutcome::Reached(snapshot) => (Some(snapshot), false),
-        WaitOutcome::TimedOut { last_snapshot } => (last_snapshot, true),
-    };
-
-    let mut status = published
-        .response
-        .status
-        .clone()
-        .normalized()
-        .as_str()
-        .to_string();
-    let mut tx_hash = published.response.tx_hash.clone();
-    if let Some(snapshot) = &wait_snapshot {
-        if let Some(s) = &snapshot.status {
-            status = s.clone().normalized().as_str().to_string();
-        }
-        if snapshot.tx_hash.is_some() {
-            tx_hash = snapshot.tx_hash.clone();
-        }
-    }
-
-    // Certificates need a confirmed anchor and a real tree.
-    let certificates_written: Option<usize> = match (&args.certificates_dir, timed_out) {
-        (Some(_), true) | (None, _) => None,
-        (Some(dir), false) => {
-            if collection.leaves.len() < 2 {
-                eprintln!(
-                    "attest: note: --certificates-dir applies to Merkle records (2+ leaves); a \
-                     single-item record needs no inclusion proof — the transaction itself is the \
-                     proof"
-                );
-                Some(0)
-            } else {
-                let snapshot = wait_snapshot
-                    .as_ref()
-                    .expect("a reached confirmed wait always carries a snapshot");
-                Some(write_certificates(
-                    dir,
-                    &collection,
-                    published.root.expect("2+ leaves publish a merkle record"),
-                    published.ar_uri.as_ref(),
-                    snapshot,
-                    args.network,
-                )?)
+        let tree_root =
+            merkle_root(&collection.leaves).map_err(|e| CliError::input(format!("attest: {e}")))?;
+        let leaf_count = collection.leaves.len() as u64;
+        root = Some(tree_root);
+        match args.publish {
+            // The address of the leaves list exists only after the upload,
+            // so the quote prices the record at its exact-width upper bound.
+            PublishModeArg::FullTree => {
+                let leaves_list =
+                    encode_leaves_list(&collection.leaves, &tree_root, collection.leaf_alg)
+                        .map_err(|e| CliError::input(format!("attest: {e}")))?;
+                let shape = RecordShape {
+                    items: vec![],
+                    signed: signer_ref.is_some(),
+                    supersedes: supersedes.is_some(),
+                    merkle: Some(MerkleShape {
+                        alg: MERKLE_ALG_ID.to_string(),
+                        uris: vec![arweave_uri_placeholder()],
+                    }),
+                };
+                PlainRecord::Storing {
+                    record_bytes_at_most: shape.estimate_record_bytes(),
+                    content: Content::Bytes(leaves_list),
+                    chunk_bytes: None,
+                    build: Box::new(move |leaves_uri| {
+                        merkle_record(
+                            &tree_root,
+                            leaf_count,
+                            Some(leaves_uri),
+                            signer_ref,
+                            supersedes_ref,
+                        )
+                    }),
+                }
             }
+            // Nothing is stored, so the record is final before the quote.
+            PublishModeArg::Root => PlainRecord::Final(merkle_record(
+                &tree_root,
+                leaf_count,
+                None,
+                signer_ref,
+                supersedes_ref,
+            )?),
         }
     };
 
-    // The receipt.
-    if let Some(receipt_path) = &args.receipt_out {
-        let receipt =
-            AttestReceipt {
-                format: RECEIPT_FORMAT,
-                mode: collection.source.as_str(),
-                record_hex: bytes_to_hex(&published.record_bytes),
-                signed: signer_pubkey_hex.is_some(),
-                signer_ed25519: signer_pubkey_hex.clone(),
-                // A single-leaf record's item carries its published `hashes`
-                // map; a Merkle record has no `items[]` (its leaves are the
-                // tree). Reporting the map — not the bare leaf — is what keeps a
-                // non-sha2 or co-hash digest labelled by its own algorithm.
-                items: published.item_hashes.as_ref().map(|hashes| {
-                    let map = ItemHashesMap::from_item_hashes(hashes);
-                    vec![ReceiptItem {
-                        sha2_256: map.sha2_256(),
-                        hashes: map,
-                    }]
-                }),
-                merkle: published.root.map(|root| ReceiptMerkle {
-                    root: bytes_to_hex(&root),
-                    leaf_count: collection.leaves.len() as u64,
-                    publish: args.publish.as_str(),
-                    ar_uri: published.ar_uri.clone(),
-                }),
-                commits: collection.commits.clone(),
-                supersedes: supersedes.as_deref().map(bytes_to_hex),
-                poe_id: published.response.id.clone(),
-                tx_hash: tx_hash.clone(),
-                status: status.clone(),
-                gateway_base_url: gateway_base_url.clone(),
-                // A replayed run consumed no quote and debited nothing: echoing
-                // the fresh quote's price would misstate the run's cost.
-                quote: if published.response.dedup_hit {
-                    None
-                } else {
-                    Some(ReceiptQuote {
-                        quote_id: published.quote.quote_id.clone(),
-                        amount: published.quote.amount.clone(),
-                        currency: published.quote.currency.clone(),
-                        expires_at: published.quote.expires_at.clone(),
-                        usd_micros: published.quote.usd_micros.clone(),
-                        breakdown: published.quote.breakdown.as_ref().map(|b| {
-                            ReceiptQuoteBreakdown {
-                                network_usd_micros: b.network_usd_micros.clone(),
-                                storage_usd_micros: b.storage_usd_micros.clone(),
-                                service_usd_micros: b.service_usd_micros.clone(),
-                            }
-                        }),
-                    })
-                },
-                idempotency_key: published.idempotency_key.clone(),
-                replayed: published.response.dedup_hit,
-                manifest: collection.manifest.clone(),
-                wait: ReceiptWait {
-                    target: args.wait.as_str(),
-                    reached: !timed_out,
-                    timed_out,
-                    block_height: wait_snapshot.as_ref().and_then(|s| s.block_height),
-                    block_time: wait_snapshot.as_ref().and_then(|s| s.block_time.clone()),
-                    num_confirmations: wait_snapshot.as_ref().map_or(0, |s| s.num_confirmations),
-                },
-                certificates_dir: args.certificates_dir.clone(),
-                certificates_written,
-                balance_after_usd_micros: published.response.balance_after_usd_micros.clone(),
-            };
-        let json = serde_json::to_string_pretty(&receipt).expect("receipt serialises");
-        std::fs::write(receipt_path, format!("{json}\n")).map_err(|e| {
-            CliError::network(format!(
-                "attest: cannot write --receipt-out {receipt_path}: {e}"
-            ))
-        })?;
+    // Everything local is done. The order proves that the manifest, the
+    // receipt and the certificates can be written before the first request.
+    let mut outputs = vec![record_file_location()];
+    if collection.manifest.is_some() {
+        outputs.push(OutputLocation::File {
+            option: "--manifest-out",
+            path: Path::new(&args.manifest_out),
+        });
     }
-
-    // Both the map and the legacy field derive from the item's published
-    // `hashes`, so the sha2-256 convenience field can never carry a non-sha2
-    // digest and is simply absent when the item has no sha2-256 entry.
-    let item_hashes = published
-        .item_hashes
-        .as_ref()
-        .map(|hashes| ItemHashesMap::from_item_hashes(hashes));
-    let item_sha2_256 = item_hashes.as_ref().and_then(ItemHashesMap::sha2_256);
-
-    let outcome = AttestOutcome {
-        mode: collection.source.as_str(),
-        record: if published.root.is_some() {
-            "merkle"
-        } else {
-            "items"
+    if let Some(path) = args.receipt_out.as_deref() {
+        outputs.push(OutputLocation::File {
+            option: "--receipt-out",
+            path: Path::new(path),
+        });
+    }
+    if let Some(path) = args.certificates_dir.as_deref() {
+        outputs.push(OutputLocation::Directory {
+            option: "--certificates-dir",
+            path: Path::new(path),
+            makes: |name| is_numbered_name(name, CERTIFICATE_FILE_SUFFIX),
+            replaces: true,
+        });
+    }
+    // A file this program writes is never selected, as far as its path tells.
+    // Here the files are held against the outputs once more, by what they
+    // are: another name of the same file is that file.
+    let inputs: Vec<InputFile<'_>> = selected
+        .iter()
+        .map(|(_, path)| InputFile {
+            option: "--paths",
+            path,
+        })
+        .chain(inputs_named_by([
+            ("--seed-file", &args.seed_file),
+            ("--api-key-file", &args.gateway.api_key_file),
+        ]))
+        .collect();
+    let order = Order::open(
+        &gateway,
+        Terms {
+            command: "attest",
+            payment: &args.payment,
+            kept_max_usd_micros: None,
+            wait: Some(args.wait),
+            timeout_seconds: args.timeout,
+            json: args.json,
         },
-        id: published.response.id.clone(),
-        tx_hash,
-        status: status.clone(),
+        &outputs,
+        &inputs,
+    )?;
+    let mut report = AttestReport {
+        args: &args,
+        collection,
+        root,
         item_hashes,
-        item_sha2_256,
-        root: published.root.map(|r| bytes_to_hex(&r)),
-        leaf_count: published.root.map(|_| collection.leaves.len() as u64),
-        ar_uri: published.ar_uri.clone(),
-        price_usd_micros: if published.response.dedup_hit {
-            None
-        } else {
-            Some(published.quote.amount.clone())
-        },
-        balance_after_usd_micros: published.response.balance_after_usd_micros.clone(),
-        idempotency_key: published.idempotency_key.clone(),
-        replayed: published.response.dedup_hit,
-        manifest_path: collection.manifest.as_ref().map(|m| m.path.clone()),
-        manifest_sha2_256: collection.manifest.as_ref().map(|m| m.sha2_256.clone()),
-        receipt_path: args.receipt_out.clone(),
-        certificates_written,
-        wait_target: args.wait.as_str(),
-        wait_reached: !timed_out,
+        signer_pubkey_hex: signer.as_ref().map(|s| bytes_to_hex(&s.signer_pubkey())),
+        supersedes_hex: supersedes.as_deref().map(bytes_to_hex),
+        gateway_base_url: gateway.base_url().to_string(),
+        certificates_written: None,
     };
-    emit_outcome(&outcome, args.json);
-
-    if timed_out {
-        return Err(CliError::new(
-            3,
-            format!(
-                "attest: timed out after {}s waiting for '{}'; the publish continues on the \
-                 gateway (record {}, status {status}) — re-running the same attest resumes \
-                 tracking without re-anchoring",
-                args.timeout,
-                args.wait.as_str(),
-                published.response.id
-            ),
-        ));
-    }
-    Ok(())
+    order.publish_plain(plan, &mut report)
 }
 
 #[cfg(test)]
@@ -1607,13 +1890,10 @@ mod tests {
             seed: None,
             seed_file: None,
             seed_stdin: false,
-            api_key: None,
-            base_url: None,
-            gateway_profile: None,
-            idempotency_key: "auto".to_string(),
+            gateway: GatewayOptions::default(),
             wait: WaitTargetArg::Confirmed,
             timeout: 600,
-            max_usd: None,
+            payment: PaymentArgs::default(),
             supersedes: None,
             receipt_out: None,
             certificates_dir: None,
@@ -1708,13 +1988,40 @@ mod tests {
         // all; there the hazard cannot exist and the scan has nothing to find.
         let bad = dir.path().join(OsStr::from_bytes(b"bad\x80.bin"));
         if std::fs::write(&bad, b"x").is_err() {
-            refuse_non_utf8_under(dir.path()).unwrap();
+            refuse_non_utf8_under(dir.path(), None).unwrap();
             return;
         }
-        let err = refuse_non_utf8_under(dir.path()).unwrap_err();
+        let err = refuse_non_utf8_under(dir.path(), Some(1)).unwrap_err();
         assert_eq!(err.code, 4);
         assert!(err.message.contains("not valid UTF-8"));
         assert!(err.message.contains("bad"), "{}", err.message);
+
+        // A name below what the pattern can reach is none of its business.
+        let above = tempfile::tempdir().unwrap();
+        let sub = above.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::rename(&bad, sub.join(bad.file_name().unwrap())).unwrap();
+        refuse_non_utf8_under(above.path(), Some(1)).unwrap();
+        assert_eq!(
+            refuse_non_utf8_under(above.path(), Some(2))
+                .unwrap_err()
+                .code,
+            4
+        );
+        assert_eq!(
+            refuse_non_utf8_under(above.path(), None).unwrap_err().code,
+            4
+        );
+    }
+
+    #[test]
+    fn a_pattern_reaches_as_many_levels_as_it_has_parts_left() {
+        assert_eq!(glob_levels("dist/*.js"), Some(1));
+        assert_eq!(glob_levels("*.js"), Some(1));
+        assert_eq!(glob_levels("dist/*/static/*.js"), Some(3));
+        assert_eq!(glob_levels("/abs/dist/a**/*"), Some(2));
+        assert_eq!(glob_levels("dist/**/*"), None);
+        assert_eq!(glob_levels("*/a/**"), None);
     }
 
     #[test]
@@ -1737,7 +2044,11 @@ mod tests {
         let pattern = format!("{}/*.txt", dir.path().display());
         // The same selection twice (glob + literal) must not duplicate.
         let literal = dir.path().join("a.txt").display().to_string();
-        let selected = expand_paths(&[pattern, literal]).unwrap();
+        let selected = expand_paths(&AttestArgs {
+            paths: vec![pattern, literal],
+            ..base_args()
+        })
+        .unwrap();
         let names: Vec<&str> = selected
             .iter()
             .map(|(n, _)| n.rsplit('/').next().unwrap())
@@ -1748,7 +2059,11 @@ mod tests {
     #[test]
     fn literal_directory_path_is_an_input_error() {
         let dir = tempfile::tempdir().unwrap();
-        let err = expand_paths(&[dir.path().display().to_string()]).unwrap_err();
+        let err = expand_paths(&AttestArgs {
+            paths: vec![dir.path().display().to_string()],
+            ..base_args()
+        })
+        .unwrap_err();
         assert_eq!(err.code, 4);
         assert!(err.message.contains("directory"));
     }
@@ -1778,19 +2093,6 @@ mod tests {
     }
 
     #[test]
-    fn auto_mode_sends_no_idempotency_key_and_explicit_passes_verbatim() {
-        // `auto` must not synthesize a key: the gateway's key contract hashes
-        // the whole request body, and the body carries a fresh quote_id every
-        // run, so any fixed key would 409 on re-run. Safe re-runs ride the
-        // gateway's byte-identical record dedup instead.
-        assert_eq!(resolve_idempotency_key("auto"), None);
-        assert_eq!(
-            resolve_idempotency_key("ci-run-42"),
-            Some("ci-run-42".to_string())
-        );
-    }
-
-    #[test]
     fn leaf_values_are_validated_and_ordered() {
         let a = "ab".repeat(32);
         let b = "cd".repeat(32);
@@ -1816,6 +2118,7 @@ mod tests {
             labels: vec![None],
             leaf_alg: None,
             manifest: None,
+            manifest_bytes: None,
             commits: None,
             single_source_path: None,
             single_source_bytes: None,
@@ -1847,6 +2150,7 @@ mod tests {
             labels: vec![None],
             leaf_alg: Some("sha2-256"),
             manifest: None,
+            manifest_bytes: None,
             commits: None,
             single_source_path: None,
             single_source_bytes: Some(bytes.clone()),
@@ -1900,8 +2204,8 @@ mod tests {
     fn attest_args_debug_redacts_seed_and_api_key() {
         let mut args = base_args();
         args.seed = Some("ab".repeat(32));
-        args.api_key = Some("super-secret-bearer".to_string());
-        args.base_url = Some("https://gw.example/api/v1".to_string());
+        args.gateway.api_key = Some("super-secret-bearer".to_string());
+        args.gateway.base_url = Some("https://gw.example/api/v1".to_string());
         let rendered = format!("{args:?}");
         assert!(!rendered.contains(&"ab".repeat(32)));
         assert!(!rendered.contains("super-secret-bearer"));

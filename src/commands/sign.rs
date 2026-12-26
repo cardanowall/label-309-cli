@@ -23,19 +23,16 @@
 //!
 //! This surface is PATH-1 ONLY (identity Ed25519). The CIP-30 wallet path
 //! (path-2) is owned elsewhere.
-//!
-//! Exit codes: `0` ok / `4` CLI input error (bad seed/hash/signature, structurally
-//! invalid record, or a `--hashed` flag that disagrees with the prepare output) /
-//! `2` IO error (unreadable `--in` file).
 
-use std::io::Read;
+use std::path::Path;
 
 use cardanowall::client::{
     assemble_cose_sign1, assemble_cose_sign1_hashed, prepare_sig_structure,
     prepare_sig_structure_hashed, OffHostSignError, Signer,
 };
 use cardanowall::poe_standard::{
-    encode_poe_record, validate_poe_record, ItemEntry, PoeRecord, ValidateResult, ValidatorOptions,
+    encode_poe_record, validate_poe_record, EncodeRecordOptions, ItemEntry, PoeRecord,
+    ValidateResult, ValidatorOptions,
 };
 use cardanowall::seed_derive::signer_from_seed;
 use clap::{Args, Subcommand};
@@ -43,8 +40,11 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::commands::publish_common::{parse_cohash_spec, resolve_content_hash_algs};
+use crate::outln;
+use crate::output::{stdout_json, Foreign};
 use crate::secret::{resolve_secret_bytes, SecretEnv, SecretKind, SystemSecretEnv};
-use crate::util::{bytes_to_hex, hex_to_bytes, is_all_hex, CliError};
+use crate::util::files::{read_bounded, SMALL_INPUT_BYTES};
+use crate::util::{bytes_to_hex, hex_to_bytes, is_all_hex, stdin, CliError};
 
 const ED25519_PUBKEY_BYTES: usize = 32;
 const ED25519_SIGNATURE_BYTES: usize = 64;
@@ -67,6 +67,48 @@ impl SignArgs {
             SignVerb::Prepare(_) => true,
             SignVerb::Assemble(a) => a.source.json,
         }
+    }
+
+    /// Refuse an option that changes nothing about this run, before a file
+    /// or a key is read: whoever gave it expects something of it.
+    fn refuse_options_without_effect(&self) -> Result<(), CliError> {
+        let source = match &self.verb {
+            SignVerb::Record(a) => &a.source,
+            SignVerb::Prepare(a) => &a.source,
+            SignVerb::Assemble(a) => &a.source,
+        };
+        if source.hash.is_none() && !source.hash_alg.is_empty() {
+            return Err(CliError::input(
+                "sign: --hash-alg has no effect without --hash: it names the algorithm of a \
+                 bare digest, and a record given with --in or on standard input carries its \
+                 own digests",
+            ));
+        }
+        if let SignVerb::Prepare(a) = &self.verb {
+            if a.signer_pubkey.is_some() && a.seed.present() {
+                return Err(CliError::input(
+                    "sign prepare: a seed option has no effect with --signer-pubkey: the key \
+                     names the signer, and the seed is not read. Give one or the other.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The verb's full name and the options that read stdin on this command
+    /// line. A record that comes from neither `--in` nor `--hash` is read
+    /// from stdin, so it counts as a reader.
+    #[must_use]
+    pub fn stdin_readers(&self) -> (&'static str, Vec<String>) {
+        let (name, source, seed) = match &self.verb {
+            SignVerb::Record(a) => ("sign record", &a.source, Some(&a.seed)),
+            SignVerb::Prepare(a) => ("sign prepare", &a.source, Some(&a.seed)),
+            SignVerb::Assemble(a) => ("sign assemble", &a.source, None),
+        };
+        let record = (source.r#in.is_none() && source.hash.is_none())
+            .then(|| "the record (neither --in nor --hash is given)".to_string());
+        let seed = seed.and_then(|seed| seed.secret_args().stdin_reader(SecretKind::Seed));
+        (name, record.into_iter().chain(seed).collect())
     }
 }
 
@@ -211,19 +253,12 @@ struct SignedRecordOutput {
 ///
 /// Returns [`CliError`] with the verb's mapped exit code.
 pub fn run(args: SignArgs) -> Result<(), CliError> {
+    args.refuse_options_without_effect()?;
     match args.verb {
         SignVerb::Record(a) => run_record(a),
         SignVerb::Prepare(a) => run_prepare(a),
         SignVerb::Assemble(a) => run_assemble(a),
     }
-}
-
-fn read_stdin_bytes() -> Result<Vec<u8>, CliError> {
-    let mut buf = Vec::new();
-    std::io::stdin()
-        .read_to_end(&mut buf)
-        .map_err(|e| CliError::network(format!("sign: cannot read stdin: {e}")))?;
-    Ok(buf)
 }
 
 /// Build a minimal single-item hash-only record from a precomputed-hash spec:
@@ -316,11 +351,15 @@ fn resolve_record(source: &RecordSource) -> Result<ResolvedRecord, CliError> {
         });
     }
     if let Some(path) = &source.r#in {
-        let raw = std::fs::read(path)
-            .map_err(|e| CliError::network(format!("sign: cannot read --in {path}: {e}")))?;
-        return record_from_source_bytes(&raw, &format!("--in {path}"));
+        let raw = read_bounded(Path::new(path), SMALL_INPUT_BYTES).map_err(|e| {
+            CliError::unreadable(
+                format_args!("sign: cannot read --in {}", Foreign::from(path)),
+                &e,
+            )
+        })?;
+        return record_from_source_bytes(&raw, &format!("--in {}", Foreign::from(path)));
     }
-    let raw = read_stdin_bytes()?;
+    let raw = stdin::read_bytes(SMALL_INPUT_BYTES)?;
     if raw.is_empty() {
         return Err(CliError::input(
             "sign: no record source — pass --hash, --in <file>, or pipe to stdin",
@@ -356,7 +395,7 @@ fn emit_signed_record(
     signer_pubkey: &[u8],
     json: bool,
 ) -> Result<(), CliError> {
-    let cbor = encode_poe_record(record)
+    let cbor = encode_poe_record(record, &EncodeRecordOptions::default())
         .map_err(|e| CliError::input(format!("sign: record encode failed: {e}")))?;
     let cbor_hex = bytes_to_hex(&cbor);
     if json {
@@ -365,18 +404,15 @@ fn emit_signed_record(
             sig_index: record.sigs.as_ref().map_or(1, Vec::len).saturating_sub(1),
             signer_pubkey_hex: bytes_to_hex(signer_pubkey),
         };
-        println!(
-            "{}",
-            serde_json::to_string(&payload).expect("SignedRecordOutput serialises")
-        );
+        stdout_json(&payload, false)?;
     } else {
-        println!("{cbor_hex}");
+        outln!("{cbor_hex}")?;
     }
     Ok(())
 }
 
 fn map_off_host_err(verb: &str, err: OffHostSignError) -> CliError {
-    CliError::input(format!("sign {verb}: {err}"))
+    CliError::input(format!("sign {verb}: {}", Foreign::display(&err)))
 }
 
 fn run_record(args: SignRecordArgs) -> Result<(), CliError> {
@@ -386,13 +422,18 @@ fn run_record(args: SignRecordArgs) -> Result<(), CliError> {
     let signer_pubkey = signer.signer_pubkey();
     let record = resolve_record(&args.source)?.record;
 
-    let prepared = prepare_sig_structure(&record, &signer_pubkey)
+    let prepared = prepare_sig_structure(&record, &signer_pubkey, &EncodeRecordOptions::default())
         .map_err(|e| map_off_host_err("record", e))?;
     let signature = signer
         .sign(&prepared.sig_structure_bytes)
         .map_err(|e| CliError::input(format!("sign record: {e}")))?;
-    let assembled = assemble_cose_sign1(&record, &signer_pubkey, &signature)
-        .map_err(|e| map_off_host_err("record", e))?;
+    let assembled = assemble_cose_sign1(
+        &record,
+        &signer_pubkey,
+        &signature,
+        &EncodeRecordOptions::default(),
+    )
+    .map_err(|e| map_off_host_err("record", e))?;
 
     let mut signed = record;
     let mut sigs = signed.sigs.take().unwrap_or_default();
@@ -403,6 +444,10 @@ fn run_record(args: SignRecordArgs) -> Result<(), CliError> {
 
 /// The signer pubkey for prepare: from --signer-pubkey when present (so a fully
 /// air-gapped seed never touches this host) otherwise derived from the seed.
+///
+/// With --signer-pubkey the seed is not looked for at all, so a
+/// `CARDANOWALL_SEED` left in the environment is neither read nor in the
+/// way. Without it the seed comes from an option or from that variable.
 fn resolve_signer_pubkey_for_prepare(
     args: &SignPrepareArgs,
     env: &dyn SecretEnv,
@@ -410,7 +455,7 @@ fn resolve_signer_pubkey_for_prepare(
     if args.signer_pubkey.is_some() {
         return resolve_pubkey_hex(args.signer_pubkey.as_deref(), "--signer-pubkey");
     }
-    if args.seed.present() {
+    if args.seed.present() || env.var(SecretKind::Seed.env_var()).is_some() {
         let seed = resolve_seed(&args.seed, env)?;
         let signer =
             signer_from_seed(&seed).map_err(|e| CliError::input(format!("sign prepare: {e}")))?;
@@ -425,15 +470,16 @@ fn resolve_signer_pubkey_for_prepare(
 fn run_prepare(args: SignPrepareArgs) -> Result<(), CliError> {
     let signer_pubkey = resolve_signer_pubkey_for_prepare(&args, &SystemSecretEnv)?;
     let record = resolve_record(&args.source)?.record;
-    let record_cbor = encode_poe_record(&record)
+    let record_cbor = encode_poe_record(&record, &EncodeRecordOptions::default())
         .map_err(|e| CliError::input(format!("sign prepare: record encode failed: {e}")))?;
     // JSON only: the external signer + the assemble step consume these fields
     // programmatically, so a single machine-readable object is the right shape.
     // The `hashed` marker travels with the record so `assemble` can reject a
     // mode mismatch instead of emitting an unverifiable signature.
     let payload = if args.hashed {
-        let prepared = prepare_sig_structure_hashed(&record, &signer_pubkey)
-            .map_err(|e| map_off_host_err("prepare", e))?;
+        let prepared =
+            prepare_sig_structure_hashed(&record, &signer_pubkey, &EncodeRecordOptions::default())
+                .map_err(|e| map_off_host_err("prepare", e))?;
         // `to_sign_hash_hex` exposes the 28-byte BLAKE2b-224 digest the signer
         // commits to; `sig_structure_hex` remains the exact bytes it feeds to
         // Ed25519, symmetric with the non-hashed path.
@@ -446,8 +492,9 @@ fn run_prepare(args: SignPrepareArgs) -> Result<(), CliError> {
             "hashed": true,
         })
     } else {
-        let prepared = prepare_sig_structure(&record, &signer_pubkey)
-            .map_err(|e| map_off_host_err("prepare", e))?;
+        let prepared =
+            prepare_sig_structure(&record, &signer_pubkey, &EncodeRecordOptions::default())
+                .map_err(|e| map_off_host_err("prepare", e))?;
         serde_json::json!({
             "sig_structure_hex": bytes_to_hex(&prepared.sig_structure_bytes),
             "protected_header_hex": bytes_to_hex(&prepared.protected_header_bytes),
@@ -456,7 +503,7 @@ fn run_prepare(args: SignPrepareArgs) -> Result<(), CliError> {
             "hashed": false,
         })
     };
-    println!("{payload}");
+    stdout_json(&payload, false)?;
     Ok(())
 }
 
@@ -506,11 +553,21 @@ fn assemble_signed_record(
     hashed: bool,
 ) -> Result<PoeRecord, CliError> {
     let assembled = if hashed {
-        assemble_cose_sign1_hashed(&record, signer_pubkey, signature)
-            .map_err(|e| map_off_host_err("assemble", e))?
+        assemble_cose_sign1_hashed(
+            &record,
+            signer_pubkey,
+            signature,
+            &EncodeRecordOptions::default(),
+        )
+        .map_err(|e| map_off_host_err("assemble", e))?
     } else {
-        assemble_cose_sign1(&record, signer_pubkey, signature)
-            .map_err(|e| map_off_host_err("assemble", e))?
+        assemble_cose_sign1(
+            &record,
+            signer_pubkey,
+            signature,
+            &EncodeRecordOptions::default(),
+        )
+        .map_err(|e| map_off_host_err("assemble", e))?
     };
     let mut signed = record;
     let mut sigs = signed.sigs.take().unwrap_or_default();
@@ -571,14 +628,28 @@ mod tests {
 
         // prepare → sign → assemble must reproduce what `sign record` does inline.
         let record = record_from_hash_spec(&digest, &[]).unwrap();
-        let prepared = prepare_sig_structure(&record, &pubkey).unwrap();
+        let prepared =
+            prepare_sig_structure(&record, &pubkey, &EncodeRecordOptions::default()).unwrap();
         let signature = signer.sign(&prepared.sig_structure_bytes).unwrap();
-        let from_assemble = assemble_cose_sign1(&record, &pubkey, &signature).unwrap();
+        let from_assemble = assemble_cose_sign1(
+            &record,
+            &pubkey,
+            &signature,
+            &EncodeRecordOptions::default(),
+        )
+        .unwrap();
 
         // The in-process `sign record` path signs the same structure.
-        let inline_prepared = prepare_sig_structure(&record, &pubkey).unwrap();
+        let inline_prepared =
+            prepare_sig_structure(&record, &pubkey, &EncodeRecordOptions::default()).unwrap();
         let inline_sig = signer.sign(&inline_prepared.sig_structure_bytes).unwrap();
-        let inline = assemble_cose_sign1(&record, &pubkey, &inline_sig).unwrap();
+        let inline = assemble_cose_sign1(
+            &record,
+            &pubkey,
+            &inline_sig,
+            &EncodeRecordOptions::default(),
+        )
+        .unwrap();
         assert_eq!(from_assemble.cose_sign1_bytes, inline.cose_sign1_bytes);
     }
 
@@ -588,12 +659,19 @@ mod tests {
         let signer = signer_from_seed(&seed).unwrap();
         let pubkey = signer.signer_pubkey();
         let record = record_from_hash_spec(&"22".repeat(32), &[]).unwrap();
-        let prepared = prepare_sig_structure(&record, &pubkey).unwrap();
+        let prepared =
+            prepare_sig_structure(&record, &pubkey, &EncodeRecordOptions::default()).unwrap();
         let signature = signer.sign(&prepared.sig_structure_bytes).unwrap();
-        let assembled = assemble_cose_sign1(&record, &pubkey, &signature).unwrap();
+        let assembled = assemble_cose_sign1(
+            &record,
+            &pubkey,
+            &signature,
+            &EncodeRecordOptions::default(),
+        )
+        .unwrap();
         let mut signed = record;
         signed.sigs = Some(vec![assembled.sig_entry]);
-        let cbor = encode_poe_record(&signed).unwrap();
+        let cbor = encode_poe_record(&signed, &EncodeRecordOptions::default()).unwrap();
         assert!(validate_poe_record(&cbor, &ValidatorOptions::default()).is_ok());
     }
 
@@ -640,62 +718,54 @@ mod tests {
 
     #[test]
     fn off_host_round_trip_verifies_in_both_modes() {
-        use cardanowall::cose::{cose_sign1_label309_verify, CoseVerifyResult};
-        use cardanowall::poe_standard::encode_record_body_for_signing;
+        use cardanowall::verifier::{verify_record_signatures, CardanoNetwork};
+
+        // What a verifier makes of the one signature of a record.
+        let verifies = |record: &PoeRecord| {
+            let checks = verify_record_signatures(record, CardanoNetwork::Mainnet);
+            checks.len() == 1 && checks[0].reason.is_none()
+        };
 
         let seed = [7u8; 32];
         let signer = signer_from_seed(&seed).unwrap();
         let pubkey = signer.signer_pubkey();
         let record = record_from_hash_spec(&"44".repeat(32), &[]).unwrap();
-        let body = encode_record_body_for_signing(&record).unwrap();
 
         // Non-hashed: prepare → sign → assemble → the record's signature
         // verifies. This is the pre-existing path, exercised end to end here.
-        let prepared = prepare_sig_structure(&record, &pubkey).unwrap();
+        let prepared =
+            prepare_sig_structure(&record, &pubkey, &EncodeRecordOptions::default()).unwrap();
         let plain_sig = signer.sign(&prepared.sig_structure_bytes).unwrap();
         let plain = assemble_signed_record(record.clone(), &pubkey, &plain_sig, false).unwrap();
-        let plain_cose = &plain.sigs.as_ref().unwrap()[0].cose_sign1;
-        assert!(matches!(
-            cose_sign1_label309_verify(plain_cose, &body, Some(&pubkey)),
-            CoseVerifyResult::Ok { .. }
-        ));
+        assert!(verifies(&plain));
 
         // Hashed: prepare --hashed → sign the hashed Sig_structure → assemble
         // --hashed. The verifier reconstructs Sig_structure[3] =
         // BLAKE2b-224(to_sign) from the unprotected "hashed": true header.
-        let prepared_h = prepare_sig_structure_hashed(&record, &pubkey).unwrap();
+        let prepared_h =
+            prepare_sig_structure_hashed(&record, &pubkey, &EncodeRecordOptions::default())
+                .unwrap();
         assert_eq!(prepared_h.to_sign_hash_bytes.len(), 28);
         let hashed_sig = signer.sign(&prepared_h.sig_structure_bytes).unwrap();
         let hashed = assemble_signed_record(record.clone(), &pubkey, &hashed_sig, true).unwrap();
-        let hashed_cose = &hashed.sigs.as_ref().unwrap()[0].cose_sign1;
-        assert!(matches!(
-            cose_sign1_label309_verify(hashed_cose, &body, Some(&pubkey)),
-            CoseVerifyResult::Ok { .. }
-        ));
+        assert!(verifies(&hashed));
 
-        // The modes are not interchangeable: a hashed signature assembled
-        // without the header (and vice versa) reconstructs the wrong payload and
-        // fails to verify — which is exactly why `assemble` gates on the marker.
-        let hashed_sig_wrong =
-            assemble_signed_record(record.clone(), &pubkey, &hashed_sig, false).unwrap();
-        let wrong_cose = &hashed_sig_wrong.sigs.as_ref().unwrap()[0].cose_sign1;
-        assert!(matches!(
-            cose_sign1_label309_verify(wrong_cose, &body, Some(&pubkey)),
-            CoseVerifyResult::Err(_)
-        ));
-        let plain_sig_wrong = assemble_signed_record(record, &pubkey, &plain_sig, true).unwrap();
-        let wrong_cose2 = &plain_sig_wrong.sigs.as_ref().unwrap()[0].cose_sign1;
-        assert!(matches!(
-            cose_sign1_label309_verify(wrong_cose2, &body, Some(&pubkey)),
-            CoseVerifyResult::Err(_)
-        ));
+        // The modes are not interchangeable: a signature made over one
+        // payload does not verify over the other, so assembling it in the
+        // wrong mode is refused instead of producing a record no verifier
+        // accepts.
+        let hashed_as_plain = assemble_signed_record(record.clone(), &pubkey, &hashed_sig, false);
+        assert_eq!(hashed_as_plain.unwrap_err().code, 4);
+        let plain_as_hashed = assemble_signed_record(record, &pubkey, &plain_sig, true);
+        assert_eq!(plain_as_hashed.unwrap_err().code, 4);
     }
 
     #[test]
     fn assemble_rejects_hashed_flag_mode_mismatch() {
         let dir = tempfile::tempdir().unwrap();
         let record = record_from_hash_spec(&"55".repeat(32), &[]).unwrap();
-        let record_hex = bytes_to_hex(&encode_poe_record(&record).unwrap());
+        let record_hex =
+            bytes_to_hex(&encode_poe_record(&record, &EncodeRecordOptions::default()).unwrap());
 
         // prepare stamped hashed=true; assembling WITHOUT --hashed must fail (4)
         // rather than emit a signature no verifier can check.
@@ -718,13 +788,19 @@ mod tests {
         };
         assert_eq!(run_assemble(args).unwrap_err().code, 4);
 
-        // Matching modes pass the gate and assemble (the fake signature is only
-        // rejected later, by a verifier — assembly itself embeds it verbatim).
+        // Matching modes pass the gate, and a signature that verifies over the
+        // hashed payload assembles.
+        let signer = signer_from_seed(&[9u8; 32]).unwrap();
+        let pubkey = signer.signer_pubkey();
+        let prepared =
+            prepare_sig_structure_hashed(&record, &pubkey, &EncodeRecordOptions::default())
+                .unwrap();
+        let signature = signer.sign(&prepared.sig_structure_bytes).unwrap();
         let ok_env = write_prepare_envelope(&dir, "match.json", &record_hex, true);
         let args = SignAssembleArgs {
             source: source_from_in(&ok_env),
-            signer_pubkey: Some("00".repeat(32)),
-            signature: Some("aa".repeat(64)),
+            signer_pubkey: Some(bytes_to_hex(&pubkey)),
+            signature: Some(bytes_to_hex(&signature)),
             hashed: true,
         };
         assert!(run_assemble(args).is_ok());

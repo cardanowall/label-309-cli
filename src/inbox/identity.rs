@@ -1,28 +1,24 @@
-//! Identity resolution for the inbox subcommands — raw-seed-first, no envelope.
+//! The identity an inbox command works for, from one of two sources.
 //!
-//! Two input paths:
-//!
-//! - `--seed <hex32>`        → the 32-byte master identity seed. Runs the full
-//!   derivation (Ed25519 + X25519 + X-Wing), so this is the only path that can
-//!   locate the bookmark file — its path is keyed by the Ed25519 public key,
-//!   which a raw key cannot recover.
-//! - `--secret-key <hex32>`  → a raw 32-byte recipient secret (testing + power
-//!   users). It is KEM-agnostic: the same bytes serve as the X25519 private key
-//!   OR the X-Wing decapsulation seed, and the bundle's KEM dispatch selects the
-//!   role from the sealed record's `kem` — the same semantics as
-//!   `verify --secret-key`. The Ed25519 pubkey is NOT recoverable from it, so the
-//!   bookmark-locating commands still need the seed path; this surface returns
-//!   `None` for the Ed25519 fields and callers must check.
+//! - The 32-byte master seed (`--seed` and its file, stdin and environment
+//!   forms) gives the whole identity: the Ed25519 key that names it and a
+//!   recipient key for each KEM. Only this source can find the bookmark file,
+//!   whose name comes from the Ed25519 public key.
+//! - A raw 32-byte recipient secret (`--secret-key` and its forms) carries no
+//!   word about its KEM, so the same bytes are offered as the X25519 private
+//!   key and as the X-Wing decapsulation seed, and the KEM of a sealed item
+//!   picks the role. It names no identity: the Ed25519 key is absent, and a
+//!   command that needs it has to say so.
 
 use cardanowall::sealed_poe::RecipientKeyBundle;
 use cardanowall::seed_derive::{
     derive_ed25519_keypair, derive_mlkem768x25519_keypair, derive_x25519_keypair,
 };
 use clap::Args;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::secret::{resolve_secret_bytes, SecretArgs, SecretEnv, SecretKind};
-use crate::util::{hex_to_bytes, CliError};
+use crate::util::CliError;
 
 /// The identity-input flags shared by every inbox verb: exactly one of the seed
 /// family or the secret-key family, each with raw / `*-file` / `*-stdin` variants.
@@ -43,16 +39,17 @@ pub struct IdentitySource {
     /// read the seed from stdin (also `--seed -`).
     #[arg(long = "seed-stdin")]
     pub seed_stdin: bool,
-    /// raw 32-byte recipient secret as 64-char lowercase hex — an X25519 private
-    /// key OR an X-Wing decapsulation seed, dispatched on the sealed record's KEM.
-    /// INSECURE on argv; prefer --secret-key-file / --secret-key-stdin /
-    /// CARDANOWALL_RECIPIENT_KEY.
+    /// raw 32-byte recipient secret as 64-char hex: an X25519 private key or
+    /// an X-Wing decapsulation seed, tried as the KEM of the sealed item asks.
+    /// It opens items and names no identity, so the commands that keep a
+    /// bookmark need the seed. INSECURE on argv; prefer --secret-key-file /
+    /// --secret-key-stdin / CARDANOWALL_RECIPIENT_KEY.
     #[arg(long = "secret-key")]
     pub secret_key: Option<String>,
-    /// read the X25519 secret key from a file.
+    /// read the recipient secret from a file.
     #[arg(long = "secret-key-file")]
     pub secret_key_file: Option<String>,
-    /// read the X25519 secret key from stdin.
+    /// read the recipient secret from stdin.
     #[arg(long = "secret-key-stdin")]
     pub secret_key_stdin: bool,
 }
@@ -88,6 +85,20 @@ impl IdentitySource {
             file: self.secret_key_file.clone(),
             stdin: self.secret_key_stdin,
         }
+    }
+
+    /// The options through which the identity reads stdin on this command
+    /// line.
+    #[must_use]
+    pub fn stdin_readers(&self) -> Vec<String> {
+        self.seed_args()
+            .stdin_reader(SecretKind::Seed)
+            .into_iter()
+            .chain(
+                self.secret_key_args()
+                    .stdin_reader(SecretKind::RecipientKey),
+            )
+            .collect()
     }
 
     /// Whether the user supplied any recipient identity (seed or secret-key)
@@ -183,26 +194,6 @@ impl std::fmt::Debug for ResolvedIdentity {
     }
 }
 
-/// The identity input selection: exactly one of seed / secret-key. Carries the
-/// secret as typed by the user, so it wipes on drop and its `Debug` impl
-/// redacts the value.
-#[derive(Clone, Zeroize, ZeroizeOnDrop)]
-pub enum IdentityInput {
-    /// A 32-byte master identity seed (hex).
-    Seed(String),
-    /// A raw X25519 private key as 64-char lowercase hex.
-    SecretKey(String),
-}
-
-impl std::fmt::Debug for IdentityInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            IdentityInput::Seed(_) => f.write_str("IdentityInput::Seed(<redacted>)"),
-            IdentityInput::SecretKey(_) => f.write_str("IdentityInput::SecretKey(<redacted>)"),
-        }
-    }
-}
-
 impl ResolvedIdentity {
     /// Assemble the unified [`RecipientKeyBundle`] the trial-decrypt / unwrap
     /// dispatch consumes. The single active identity contributes a one-element
@@ -218,57 +209,6 @@ impl ResolvedIdentity {
                 .unwrap_or_default(),
         }
     }
-}
-
-/// Resolve an identity from exactly one of `--seed` / `--secret-key`.
-///
-/// # Errors
-///
-/// Returns [`CliError`] (exit `4`) when neither or both are supplied, or the
-/// supplied value is malformed / the wrong length.
-pub fn resolve_identity(
-    seed: Option<&str>,
-    secret_key: Option<&str>,
-    cmd: &str,
-) -> Result<ResolvedIdentity, CliError> {
-    let input = pick_identity_input(seed, secret_key, cmd)?;
-    // Match by reference: `IdentityInput` zeroizes on drop, so the secret hex
-    // must stay inside it rather than being moved out into an unmanaged String.
-    match &input {
-        IdentityInput::Seed(hex) => resolve_from_seed_hex(hex),
-        IdentityInput::SecretKey(hex) => resolve_from_secret_key_hex(hex),
-    }
-}
-
-/// Pick exactly one identity input, rejecting "none" and "both".
-fn pick_identity_input(
-    seed: Option<&str>,
-    secret_key: Option<&str>,
-    cmd: &str,
-) -> Result<IdentityInput, CliError> {
-    match (seed, secret_key) {
-        (Some(s), None) => Ok(IdentityInput::Seed(s.to_string())),
-        (None, Some(k)) => Ok(IdentityInput::SecretKey(k.to_string())),
-        (None, None) => Err(CliError::input(format!(
-            "{cmd}: exactly one of --seed / --secret-key MUST be supplied"
-        ))),
-        (Some(_), Some(_)) => Err(CliError::input(format!(
-            "{cmd}: exactly one of --seed / --secret-key MUST be supplied (got both)"
-        ))),
-    }
-}
-
-fn resolve_from_seed_hex(seed_hex: &str) -> Result<ResolvedIdentity, CliError> {
-    let bytes = hex_to_bytes(seed_hex)
-        .map(Zeroizing::new)
-        .map_err(|e| CliError::input(format!("inbox: --seed {e}")))?;
-    if bytes.len() != 32 {
-        return Err(CliError::input(format!(
-            "inbox: seed MUST be exactly 32 bytes, got {}",
-            bytes.len()
-        )));
-    }
-    resolve_from_seed_bytes(&bytes)
 }
 
 /// Derive the full identity (Ed25519 + X25519 + X-Wing) from a 32-byte seed.
@@ -292,35 +232,14 @@ fn resolve_from_seed_bytes(bytes: &[u8]) -> Result<ResolvedIdentity, CliError> {
     Ok(resolved)
 }
 
-fn resolve_from_secret_key_hex(secret_key_hex: &str) -> Result<ResolvedIdentity, CliError> {
-    // Enforce the strict lowercase-hex shape the reference CLI requires for this
-    // power-user path (no `0x` prefix, no uppercase).
-    if secret_key_hex.len() != 64
-        || !secret_key_hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        // Report only the length: the value is a secret key and must never be
-        // echoed back into the terminal, shell history, or CI logs.
-        return Err(CliError::input(format!(
-            "inbox: --secret-key must be a 64-char lowercase-hex string; got a {}-char value",
-            secret_key_hex.chars().count()
-        )));
-    }
-    let bytes = hex_to_bytes(secret_key_hex)
-        .map(Zeroizing::new)
-        .map_err(|e| CliError::input(format!("inbox: --secret-key {e}")))?;
-    resolve_from_secret_key_bytes(&bytes)
-}
-
 /// Build a KEM-agnostic identity from 32 raw secret-key bytes (no seed → no
 /// Ed25519 derivation, so no bookmark path).
 ///
 /// A raw recipient secret carries no KEM tag, so the same 32 bytes populate BOTH
 /// bundle roles: the X25519 private key AND the X-Wing decapsulation seed. The
 /// bundle's KEM dispatch then selects the right role from the sealed record's
-/// `kem`, so a raw key opens both classical and hybrid records — the same
-/// semantics `verify --secret-key` gets from its flat KEM-agnostic key list.
+/// `kem`, so a raw key opens both classical and hybrid records, as the flat
+/// key list of `verify --secret-key` does.
 fn resolve_from_secret_key_bytes(bytes: &[u8]) -> Result<ResolvedIdentity, CliError> {
     Ok(ResolvedIdentity {
         x25519_private_key: bytes.to_vec(),
@@ -333,79 +252,73 @@ fn resolve_from_secret_key_bytes(bytes: &[u8]) -> Result<ResolvedIdentity, CliEr
 mod tests {
     use super::*;
 
-    #[test]
-    fn seed_path_yields_full_identity() {
-        let id = resolve_identity(Some(&"01".repeat(32)), None, "inbox sync").unwrap();
-        assert!(id.ed25519_public_key.is_some());
-        assert!(id.mlkem768x25519_secret_seed.is_some());
-        let bundle = id.recipient_key_bundle();
-        assert_eq!(bundle.x25519_private_keys.len(), 1);
-        assert_eq!(bundle.mlkem768x25519_secret_seeds.len(), 1);
+    use crate::secret::test_support::FakeSecretEnv;
+
+    fn source(seed: Option<&str>, secret_key: Option<&str>) -> IdentitySource {
+        IdentitySource {
+            seed: seed.map(str::to_string),
+            secret_key: secret_key.map(str::to_string),
+            ..IdentitySource::default()
+        }
+    }
+
+    fn resolved(
+        seed: Option<&str>,
+        secret_key: Option<&str>,
+    ) -> Result<ResolvedIdentity, CliError> {
+        source(seed, secret_key).resolve("inbox sync", &FakeSecretEnv::default())
     }
 
     #[test]
-    fn secret_key_path_is_kem_agnostic_without_ed25519() {
-        // A raw --secret-key derives no Ed25519 key (so it cannot locate the
-        // bookmark), but it IS KEM-agnostic: the same 32 bytes fill both bundle
-        // roles, so it opens classical AND hybrid records — matching verify.
-        let id = resolve_identity(None, Some(&"ab".repeat(32)), "inbox sync").unwrap();
-        assert!(id.ed25519_public_key.is_none());
-        assert!(id.mlkem768x25519_secret_seed.is_some());
+    fn a_seed_gives_the_whole_identity_with_a_key_of_its_own_for_each_kem() {
+        let id = resolved(Some(&"01".repeat(32)), None).unwrap();
+        assert!(id.ed25519_public_key.is_some());
         let bundle = id.recipient_key_bundle();
         assert_eq!(bundle.x25519_private_keys.len(), 1);
         assert_eq!(bundle.mlkem768x25519_secret_seeds.len(), 1);
-        // Both roles hold the identical raw key.
-        assert_eq!(
+        assert_ne!(
             bundle.x25519_private_keys[0],
             bundle.mlkem768x25519_secret_seeds[0]
         );
     }
 
     #[test]
-    fn rejects_neither_or_both() {
-        assert_eq!(
-            resolve_identity(None, None, "inbox sync").unwrap_err().code,
-            4
-        );
-        assert_eq!(
-            resolve_identity(Some("a"), Some("b"), "inbox sync")
-                .unwrap_err()
-                .code,
-            4
-        );
+    fn a_raw_key_serves_either_kem_and_names_no_identity() {
+        // The key carries no word about its KEM, so it is offered as both; no
+        // Ed25519 key follows from it, and so no bookmark.
+        let id = resolved(None, Some(&"ab".repeat(32))).unwrap();
+        assert!(id.ed25519_public_key.is_none());
+        let bundle = id.recipient_key_bundle();
+        assert_eq!(bundle.x25519_private_keys, vec![vec![0xab; 32]]);
+        assert_eq!(bundle.mlkem768x25519_secret_seeds, vec![vec![0xab; 32]]);
     }
 
     #[test]
-    fn secret_key_rejects_uppercase() {
-        assert_eq!(
-            resolve_identity(None, Some(&"AB".repeat(32)), "inbox sync")
-                .unwrap_err()
-                .code,
-            4
-        );
+    fn one_of_a_seed_and_a_raw_key_is_taken_never_both_or_neither() {
+        assert_eq!(resolved(None, None).unwrap_err().code, 4);
+        let both = resolved(Some(&"01".repeat(32)), Some(&"ab".repeat(32)));
+        assert_eq!(both.unwrap_err().code, 4);
+        // A seed in the environment next to a key on the command line is both.
+        let env = FakeSecretEnv {
+            vars: [("CARDANOWALL_SEED".to_string(), "01".repeat(32))].into(),
+            ..FakeSecretEnv::default()
+        };
+        let mixed = source(None, Some(&"ab".repeat(32))).resolve("inbox sync", &env);
+        assert_eq!(mixed.unwrap_err().code, 4);
     }
 
     #[test]
-    fn secret_key_shape_error_reports_length_not_value() {
-        // A malformed (uppercase) secret-key must reject without echoing the key
-        // bytes; the message reports only the observed length.
-        let bad = "AB".repeat(32);
-        let err = resolve_identity(None, Some(&bad), "inbox sync").unwrap_err();
-        assert_eq!(err.code, 4);
-        assert!(!err.message.contains(&bad));
-        assert!(err.message.contains("64-char"));
-    }
-
-    #[test]
-    fn seed_hex_decode_error_reports_length_not_value() {
-        // A 64-char seed-shaped value with a stray non-hex byte rejects via the
-        // shared hex decoder, which never echoes the input.
+    fn a_malformed_secret_is_refused_without_being_repeated() {
         let mut bad = "ab".repeat(31);
         bad.push_str("ax");
-        let err = resolve_identity(Some(&bad), None, "inbox sync").unwrap_err();
-        assert_eq!(err.code, 4);
-        assert!(!err.message.contains(&bad));
-        assert!(!err.message.contains(&"ab".repeat(31)));
+        for err in [
+            resolved(Some(&bad), None).unwrap_err(),
+            resolved(None, Some(&bad)).unwrap_err(),
+        ] {
+            assert_eq!(err.code, 4);
+            assert!(!err.message.contains(&bad));
+            assert!(!err.message.contains(&"ab".repeat(31)));
+        }
     }
 
     #[test]

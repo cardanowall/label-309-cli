@@ -14,8 +14,6 @@
 //!
 //! `--json` always emits the FULL (non-abbreviated) X-Wing key; the human view
 //! abbreviates it because the raw hex is ~2.4 KB.
-//!
-//! Exit codes: `0` ok / `4` CLI input error (bad / short seed).
 
 use cardanowall::hash::sha256;
 use cardanowall::recipient::{encode_age_x25519_recipient, encode_age_xwing_recipient};
@@ -27,8 +25,10 @@ use clap::Args;
 use serde::Serialize;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::output::stdout_json;
 use crate::secret::{resolve_secret_bytes, SecretArgs, SecretEnv, SecretKind, SystemSecretEnv};
 use crate::util::{bytes_to_hex, CliError};
+use crate::{errln, outln};
 
 /// Chars of X-Wing hex shown at each end in the human view before the ellipsis.
 const XWING_HEX_ABBREV_HEAD: usize = 16;
@@ -80,6 +80,15 @@ impl IdentityArgs {
             file: self.seed_file.clone(),
             stdin: self.seed_stdin,
         }
+    }
+
+    /// The options that read stdin on this command line.
+    #[must_use]
+    pub fn stdin_readers(&self) -> Vec<String> {
+        self.secret_args()
+            .stdin_reader(SecretKind::Seed)
+            .into_iter()
+            .collect()
     }
 }
 
@@ -205,33 +214,31 @@ fn abbreviate(hex: &str, head: usize) -> String {
     )
 }
 
-fn emit(outcome: &IdentityOutcome, json: bool) {
+fn emit(outcome: &IdentityOutcome, json: bool) -> Result<(), CliError> {
     if json {
         // The JSON shape is a contract; serialise the snake_case struct directly.
-        println!(
-            "{}",
-            serde_json::to_string(outcome).expect("IdentityOutcome serialises")
-        );
-        return;
+        stdout_json(outcome, false)?;
+        return Ok(());
     }
-    println!("fingerprint:   {}", outcome.fingerprint);
-    println!("ed25519:       {}", outcome.ed25519_pubkey_hex);
-    println!("x25519:        {}", outcome.x25519_pubkey_hex);
-    println!(
+    outln!("fingerprint:   {}", outcome.fingerprint)?;
+    outln!("ed25519:       {}", outcome.ed25519_pubkey_hex)?;
+    outln!("x25519:        {}", outcome.x25519_pubkey_hex)?;
+    outln!(
         "x-wing:        {}",
         abbreviate(&outcome.xwing_pubkey_hex, XWING_HEX_ABBREV_HEAD)
-    );
-    println!("age:           {}", outcome.age_recipient);
-    println!("age1pqc:       {}", outcome.age1pqc_recipient);
+    )?;
+    outln!("age:           {}", outcome.age_recipient)?;
+    outln!("age1pqc:       {}", outcome.age1pqc_recipient)?;
     if let Some(seed) = &outcome.seed {
-        println!("seed (L309):   {}", seed.l309);
-        println!("seed (hex):    {}", seed.hex);
-        eprintln!(
+        outln!("seed (L309):   {}", seed.l309)?;
+        outln!("seed (hex):    {}", seed.hex)?;
+        errln!(
             "identity: NEW seed generated — store the seed line NOW (a password manager or an \
              offline backup). It cannot be recovered, and whoever holds it controls this \
              identity."
         );
     }
+    Ok(())
 }
 
 /// Run the `identity` command.
@@ -248,12 +255,12 @@ pub fn run(args: IdentityArgs) -> Result<(), CliError> {
             ));
         }
         let outcome = generate_identity_outcome()?;
-        emit(&outcome, args.json);
+        emit(&outcome, args.json)?;
         return Ok(());
     }
     let seed = resolve_seed(&args, &SystemSecretEnv)?;
     let outcome = build_identity_outcome(&seed)?;
-    emit(&outcome, args.json);
+    emit(&outcome, args.json)?;
     Ok(())
 }
 

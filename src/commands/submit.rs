@@ -24,74 +24,74 @@
 //!   closes the air-gap loop: `sign prepare` → external signer →
 //!   `sign assemble` → `submit --record`.
 //!
-//! Storage uploads (the `--merkle` leaves-list) are size-gated: a blob at or under
-//! the resumable threshold rides the single-shot upload; a larger blob uploads in
-//! resumable chunks, so an interrupted transfer over a flaky link resumes from the
-//! server's missing set instead of restarting. `--chunk-bytes` tunes the chunk
-//! size; the server's per-chunk ceiling clamps it down when tighter.
+//! Storage uploads (`--store`, the `--merkle` leaves list) are size-gated: a
+//! blob at or under the resumable threshold rides the single-shot upload; a
+//! larger one uploads in chunks. `--chunk-bytes` tunes the chunk size; the
+//! server's per-chunk ceiling clamps it down when tighter. A `--store` file is
+//! hashed as a stream and uploaded from its path, so its size never has to fit
+//! in memory.
 //!
-//! Pricing protocol: the gateway requires the published record's canonical
-//! length to be at or under the quoted `record_bytes`. For `--hash` / `--file`
-//! the record is built (and signed) FIRST, so the quote prices its exact
-//! encoded length; for `--merkle` the `ar://` leaves-list URI exists only
-//! after the upload, so the quote is priced from the exact-width upper-bound
-//! estimate, while the leaves-list's own byte count is exact. The returned
-//! `quote_id` is consumed atomically with the record insert.
+//! The order of a publish (outputs, permission, quote, price checks, upload,
+//! publish, wait, outcome) is that of [`crate::commands::payment`]; this
+//! module builds the record and says what the outcome looks like.
+//!
+//! Pricing: the gateway requires the published record's canonical length to
+//! be at or under the quoted `record_bytes`. For `--hash` / `--file` /
+//! `--record` the record is final before the quote, which prices its exact
+//! length. For `--store` and `--merkle` the `ar://` address exists only after
+//! the upload, so the quote prices an exact-width upper bound of the record
+//! and the exact number of stored bytes.
 //!
 //! Signer architecture: the SDK never holds identity keys. The optional `--seed`
 //! is the 32-byte master identity seed; the record-signing Ed25519 key is derived
 //! from it (the same key `identity --seed` prints). Omit it to publish unsigned.
 //!
-//! Gateway-agnostic: `--base-url` (or `CARDANOWALL_BASE_URL`) and `--api-key` (or
-//! `CARDANOWALL_API_KEY`) are required; the key is an opaque bearer forwarded
-//! verbatim, never inspected.
+//! Gateway-agnostic: the address and the optional API key come from the
+//! shared gateway options; the key is an opaque bearer, never inspected.
 //!
-//! `--wait submitted|confirmed` (opt-in) follows the record's SSE lifecycle
-//! stream after the publish; `--timeout` bounds it. On expiry the summary is
-//! still printed and the process exits `3` (pending) — the publish continues
-//! server-side. Re-running submit with identical inputs is safe: the gateway
-//! deduplicates byte-identical records with no second debit. The optional
-//! `--idempotency-key` is forwarded verbatim under the gateway's strict
-//! contract (reusing a key requires a byte-identical request body).
-//!
-//! Exit codes: `0` ok / `1` server rejection or terminal publish failure / `2`
-//! network or partial-upload failure / `3` --wait timeout / `4` CLI input error.
+//! `--wait submitted|confirmed` (opt-in) follows the record after the publish;
+//! `--timeout` bounds it. A wait that does not reach its target still prints
+//! the outcome and exits `3`: the publish continues on the gateway.
+//! Publishing the same record bytes again is safe: the gateway recognises
+//! them and charges nothing.
 
-use std::io::Read;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
-use cardanowall::client::{
-    Label309Client, Label309ClientConfig, MerkleLeaf, PublishInput, PublishMerkleInput, QuoteInput,
-    ResumableSource, ResumableUploadInput, Signer,
+use cardanowall::client::{MerkleLeaf, Signer};
+use cardanowall::estimate::{ItemShape, MerkleShape, RecordShape};
+use cardanowall::merkle::{
+    decode_leaves_list, encode_leaves_list, merkle_root, DecodedLeavesList, MerkleLeavesListError,
+    MERKLE_ALG_ID,
 };
-use cardanowall::estimate::{ItemShape, RecordShape};
-use cardanowall::merkle::{decode_leaves_list, DecodedLeavesList, MerkleLeavesListError};
 use cardanowall::poe_standard::{
-    validate_poe_record, ItemEntry, PoeRecord, ValidateResult, ValidatorOptions,
+    validate_poe_record, ItemEntry, MerkleCommit, PoeRecord, ValidateResult, ValidatorOptions,
 };
 use cardanowall::seed_derive::SeedSigner;
+use cardanowall::verifier::{verify_record_signatures, CardanoNetwork, SigFailureReason};
 use clap::Args;
 use serde::Serialize;
 
+use crate::commands::payment::{
+    outcome_line, record_file_location, Content, Order, PaymentArgs, PlainRecord, Published,
+    Report, Terms, DEFAULT_WAIT_SECONDS,
+};
 use crate::commands::publish_common::{
-    arweave_uri_placeholder, cohash_content, content_upload_idempotency_key,
-    encode_record_with_signer, enforce_max_usd, map_client_error, map_publish_error,
-    map_upload_error, parse_cohash_spec, parse_supersedes, refresh_quote_if_stale,
-    resolve_content_hash_algs, resolve_optional_signer, resolve_required_gateway,
-    validate_content_uris, wait_for_poe_target, ContentHashAlg, GatewayArgs, WaitOutcome,
-    WaitTargetArg, STORED_CONTENT_UPLOAD_ROLE,
+    arweave_uri_placeholder, encode_record_with_signer, parse_cohash_spec, parse_supersedes,
+    resolve_content_hash_algs, resolve_optional_signer, validate_content_uris, ContentHashAlg,
+    WaitTargetArg,
 };
-use crate::secret::{SecretArgs, SecretEnv, ServiceGateway, SystemSecretEnv};
-use crate::util::{
-    bytes_to_hex, format_usd_micros, hex_to_bytes, is_all_hex, parse_usd_to_micros, CliError,
-};
-
-/// The storage backend `--store` uploads plaintext content to.
-const STORAGE_TARGET_ARWEAVE: &str = "arweave";
+use crate::errln;
+use crate::output::Foreign;
+use crate::secret::{SecretArgs, SecretEnv, SecretKind, SystemSecretEnv};
+use crate::service_gateway::{self, GatewayOptions};
+use crate::util::files::{dual_hash_file, read_bounded, SMALL_INPUT_BYTES};
+use crate::util::{bytes_to_hex, format_usd_micros, hex_to_bytes, is_all_hex, stdin, CliError};
 
 /// Arguments for `cardanowall submit`.
-/// `seed` (the raw argv identity seed) and `api_key` (the bearer token) are
-/// secret material, so `Debug` is hand-written to redact both: no `{:?}`, log,
-/// or panic-backtrace path can ever surface them.
+/// `seed` (the raw argv identity seed) is secret material, so `Debug` is
+/// hand-written to redact it: no `{:?}`, log, or panic-backtrace path can ever
+/// surface it. The gateway options redact their API key themselves.
 #[derive(Args)]
 pub struct SubmitArgs {
     /// precomputed digest spec (repeatable: each --hash publishes one items[]).
@@ -134,14 +134,9 @@ pub struct SubmitArgs {
     /// modes; a --record carries its own supersedes inside its bytes).
     #[arg(long = "supersedes", value_name = "TX64")]
     pub supersedes: Option<String>,
-    /// refuse to publish when the quoted price exceeds this USD amount
-    /// (e.g. '1.50'). The refusal exits 1 before any upload or publish.
-    #[arg(long = "max-usd", value_name = "USD")]
-    pub max_usd: Option<String>,
-    /// opaque bearer API key (or env CARDANOWALL_API_KEY, or the active gateway
-    /// profile). Required.
-    #[arg(long = "api-key")]
-    pub api_key: Option<String>,
+    /// what the publish may cost, and whether it is asked about.
+    #[command(flatten)]
+    pub payment: PaymentArgs,
     /// 32-byte master identity seed: 64-digit hex or the checksummed
     /// L309-SEED-1... form. Omit to publish unsigned. INSECURE on argv (shell
     /// history / ps / CI logs); prefer --seed-file / --seed-stdin /
@@ -154,36 +149,24 @@ pub struct SubmitArgs {
     /// read the seed from stdin (also `--seed -`).
     #[arg(long = "seed-stdin")]
     pub seed_stdin: bool,
-    /// target Label 309 gateway base URL (or env CARDANOWALL_BASE_URL, or the active
-    /// gateway profile). Required. Full base incl. the version segment, e.g.
-    /// `https://cardanowall.com/api/v1`.
-    #[arg(long = "base-url")]
-    pub base_url: Option<String>,
-    /// use this saved gateway profile (overrides the config default_gateway).
-    #[arg(long = "gateway-profile")]
-    pub gateway_profile: Option<String>,
-    /// chunk size in bytes for a resumable storage upload (--merkle leaves-list).
-    /// A blob over the resumable threshold uploads in chunks so an interrupted
-    /// transfer over a flaky link resumes instead of restarting; one at or under
-    /// it rides the single-shot path. The server's per-chunk ceiling clamps this
+    /// the gateway to publish through, and its API key.
+    #[command(flatten)]
+    pub gateway: GatewayOptions,
+    /// chunk size in bytes for a large storage upload (--store, --merkle). A
+    /// blob over the resumable threshold uploads in chunks; one at or under it
+    /// rides the single-shot path. The server's per-chunk ceiling clamps this
     /// down when it is tighter. Omit for the default.
     #[arg(long = "chunk-bytes")]
     pub chunk_bytes: Option<u64>,
-    /// optional Idempotency-Key forwarded verbatim. The gateway's contract is
-    /// strict: reusing a key requires a byte-identical request body (which
-    /// includes the quote_id), otherwise the publish is rejected (409).
-    /// Re-running submit with identical inputs is already safe without a key —
-    /// byte-identical records deduplicate server-side with no second debit.
-    #[arg(long = "idempotency-key", value_name = "KEY")]
-    pub idempotency_key: Option<String>,
     /// after publishing, follow the record's lifecycle stream until it reaches
     /// this state (omit to return immediately after gateway acceptance).
     #[arg(long = "wait", value_enum)]
     pub wait: Option<WaitTargetArg>,
-    /// --wait deadline in seconds. On expiry the summary is still printed and
-    /// the process exits 3 (pending) — the publish continues on the gateway.
-    #[arg(long = "timeout", default_value_t = 600, value_name = "SECONDS")]
-    pub timeout: u64,
+    /// --wait deadline in seconds (default: 600; needs --wait). On expiry
+    /// the outcome is still printed and the process exits 3 (pending): the
+    /// publish continues on the gateway.
+    #[arg(long = "timeout", value_name = "SECONDS")]
+    pub timeout: Option<u64>,
     /// emit a machine-readable JSON summary on stdout.
     #[arg(long)]
     pub json: bool,
@@ -200,15 +183,12 @@ impl std::fmt::Debug for SubmitArgs {
             .field("record", &self.record)
             .field("hash_alg", &self.hash_alg)
             .field("supersedes", &self.supersedes)
-            .field("max_usd", &self.max_usd)
-            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("payment", &self.payment)
             .field("seed", &self.seed.as_ref().map(|_| "[redacted]"))
             .field("seed_file", &self.seed_file)
             .field("seed_stdin", &self.seed_stdin)
-            .field("base_url", &self.base_url)
-            .field("gateway_profile", &self.gateway_profile)
+            .field("gateway", &self.gateway)
             .field("chunk_bytes", &self.chunk_bytes)
-            .field("idempotency_key", &self.idempotency_key)
             .field("wait", &self.wait)
             .field("timeout", &self.timeout)
             .field("json", &self.json)
@@ -216,30 +196,119 @@ impl std::fmt::Debug for SubmitArgs {
     }
 }
 
+/// The outcome on stdout (`--json`). Without `--wait` it has no `wait_*`
+/// fields.
 #[derive(Debug, Serialize)]
-struct SubmitOutcome {
+struct SubmitOutcome<'a> {
     mode: &'static str,
-    id: String,
-    tx_hash: Option<String>,
-    status: String,
-    /// The exact canonical-CBOR record bytes that were published, hex-encoded
-    /// — archive them; a verifier compares them against the on-chain
-    /// metadata byte for byte.
+    id: &'a str,
+    tx_hash: Option<&'a str>,
+    status: &'a str,
+    /// The exact canonical-CBOR record bytes that were published, hex-encoded:
+    /// a verifier compares them against the on-chain metadata byte for byte.
     record_hex: String,
+    /// How many items the record that was sent has. Absent for a record
+    /// without items.
     #[serde(skip_serializing_if = "Option::is_none")]
     items_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    root: Option<String>,
+    root: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     leaf_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    ar_uri: Option<String>,
-    /// Whether the gateway replayed an already-anchored byte-identical record
-    /// (no new debit). `None` on the --merkle path, where the SDK helper does
-    /// not report the dedup disposition.
+    ar_uri: Option<&'a str>,
+    /// Whether the gateway answered with a record it already had (no new
+    /// charge).
+    replayed: bool,
+    /// What the publish cost: what storage was charged plus what the publish
+    /// charged. Absent on a replayed run.
     #[serde(skip_serializing_if = "Option::is_none")]
-    replayed: Option<bool>,
-    balance_after_usd_micros: String,
+    price_usd_micros: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    balance_after_usd_micros: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_target: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_reached: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_error: Option<&'a str>,
+}
+
+/// What `submit` knows about its record besides what the gateway said.
+struct SubmitReport {
+    mode: Mode,
+    /// The Merkle root and leaf count, for a `--merkle` publish.
+    merkle: Option<(String, u64)>,
+}
+
+impl Report for SubmitReport {
+    fn receipt(&self, _published: &Published) -> Option<(PathBuf, String)> {
+        None
+    }
+
+    fn json(&self, published: &Published) -> String {
+        let wait = published.wait.as_ref();
+        outcome_line(&SubmitOutcome {
+            mode: self.mode.as_str(),
+            id: &published.id,
+            tx_hash: published.tx_hash.as_deref(),
+            status: &published.status,
+            record_hex: bytes_to_hex(&published.record_bytes),
+            items_count: published.items_count,
+            root: self.merkle.as_ref().map(|(root, _)| root.as_str()),
+            leaf_count: self.merkle.as_ref().map(|(_, count)| *count),
+            ar_uri: published.uris.first().map(String::as_str),
+            replayed: published.replayed,
+            price_usd_micros: published.price_usd_micros.as_deref(),
+            balance_after_usd_micros: published.balance_after_usd_micros.as_deref(),
+            wait_target: wait.map(|wait| wait.target),
+            wait_reached: wait.map(|wait| wait.reached),
+            wait_error: wait.and_then(|wait| wait.error.as_deref()),
+        })
+    }
+
+    fn text(&self, published: &Published) -> String {
+        let mut text = String::new();
+        let _ = writeln!(
+            text,
+            "{}: {}",
+            published.heading(),
+            Foreign::from(&published.id)
+        );
+        let _ = writeln!(text, "  status:      {}", Foreign::from(&published.status));
+        let _ = writeln!(
+            text,
+            "  tx_hash:     {}",
+            Foreign::new(published.tx_hash.as_deref().unwrap_or("<pending>"))
+        );
+        if let Some((root, leaf_count)) = &self.merkle {
+            let _ = writeln!(text, "  root:        {root}");
+            let _ = writeln!(text, "  leaf_count:  {leaf_count}");
+        } else if let Some(items) = published.items_count {
+            let _ = writeln!(text, "  items_count: {items}");
+        }
+        if let Some(uri) = published.uris.first() {
+            let _ = writeln!(text, "  ar_uri:      {}", Foreign::from(uri));
+        }
+        if let Some(price) = &published.price_usd_micros {
+            let _ = writeln!(
+                text,
+                "  price:       {}",
+                Foreign::new(format_usd_micros(price))
+            );
+        }
+        if let Some(balance) = &published.balance_after_usd_micros {
+            let _ = writeln!(
+                text,
+                "  balance:     {}",
+                Foreign::new(format_usd_micros(balance))
+            );
+        }
+        if published.replayed {
+            text.push_str("  replayed:    true (the gateway had this record; no new charge)\n");
+        }
+        text
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,25 +338,56 @@ impl SubmitArgs {
             stdin: self.seed_stdin,
         }
     }
-}
 
-/// Resolve the required service gateway (base URL + API key) through
-/// `flag > env > active gateway profile`.
-fn resolve_gateway(args: &SubmitArgs, env: &dyn SecretEnv) -> Result<ServiceGateway, CliError> {
-    resolve_required_gateway(
-        GatewayArgs {
-            base_url: args.base_url.as_deref(),
-            api_key: args.api_key.as_deref(),
-            gateway_profile: args.gateway_profile.as_deref(),
-        },
-        "submit",
-        env,
-    )
+    /// The options that read stdin on this command line.
+    #[must_use]
+    pub fn stdin_readers(&self) -> Vec<String> {
+        (self.record.as_deref() == Some("-"))
+            .then(|| "--record -".to_string())
+            .into_iter()
+            .chain(self.seed_secret_args().stdin_reader(SecretKind::Seed))
+            .chain(self.gateway.stdin_reader())
+            .collect()
+    }
 }
 
 /// Build the optional seed signer via the shared secret layer.
 fn resolve_signer(args: &SubmitArgs, env: &dyn SecretEnv) -> Result<Option<SeedSigner>, CliError> {
     resolve_optional_signer(&args.seed_secret_args(), "submit", env)
+}
+
+/// Refuse an option that changes nothing about this run, before a file, a
+/// key or the gateway is touched: whoever gave it expects something of it.
+fn refuse_options_without_effect(args: &SubmitArgs, mode: Mode) -> Result<(), CliError> {
+    if mode == Mode::Record && !args.hash_alg.is_empty() {
+        return Err(CliError::input(
+            "submit: --hash-alg has no effect with --record: the record is published byte \
+             for byte and carries its own digests",
+        ));
+    }
+    // Whoever gives a seed expects a signature, and this mode cannot add one.
+    if mode == Mode::Record && (args.seed.is_some() || args.seed_file.is_some() || args.seed_stdin)
+    {
+        return Err(CliError::input(
+            "submit: --record publishes the pre-built bytes verbatim and never signs; remove \
+             the seed flags (sign the record before assembling it, e.g. with `sign record` or \
+             the prepare/assemble flow)",
+        ));
+    }
+    let stores = mode == Mode::Merkle || (mode == Mode::File && args.store);
+    if args.chunk_bytes.is_some() && !stores {
+        return Err(CliError::input(
+            "submit: --chunk-bytes has no effect here: it sizes the chunks of a storage \
+             upload, and only --file with --store and --merkle upload anything",
+        ));
+    }
+    if args.timeout.is_some() && args.wait.is_none() {
+        return Err(CliError::input(
+            "submit: --timeout has no effect without --wait: it bounds the wait, and \
+             without one the command returns once the gateway has taken the record",
+        ));
+    }
+    Ok(())
 }
 
 fn choose_mode(args: &SubmitArgs) -> Result<Mode, CliError> {
@@ -332,11 +432,14 @@ fn choose_mode(args: &SubmitArgs) -> Result<Mode, CliError> {
 /// - a plain text file with one 64-hex leaf per line, which carries no
 ///   `leaf_alg` claim.
 fn load_merkle_leaves(path: &str) -> Result<(Vec<MerkleLeaf>, Option<String>), CliError> {
-    let raw = std::fs::read(path)
-        .map_err(|e| CliError::network(format!("submit: cannot read --merkle {path}: {e}")))?;
+    let shown = Foreign::from(path);
+    let raw = std::fs::read(path).map_err(|e| {
+        CliError::unreadable(format_args!("submit: cannot read --merkle {shown}"), &e)
+    })?;
     let artifact_error = |e: MerkleLeavesListError| {
         CliError::input(format!(
-            "submit: --merkle {path} is not a valid leaves-list artifact: {e}"
+            "submit: --merkle {shown} is not a valid leaves-list artifact: {}",
+            Foreign::display(&e)
         ))
     };
     let Ok(text) = std::str::from_utf8(&raw) else {
@@ -349,7 +452,7 @@ fn load_merkle_leaves(path: &str) -> Result<(Vec<MerkleLeaf>, Option<String>), C
     // its hex-text form (the shape the `merkle build` outcome prints).
     if !trimmed.is_empty() && trimmed.len() != 64 && is_all_hex(trimmed) {
         let bytes = hex_to_bytes(trimmed)
-            .map_err(|e| CliError::input(format!("submit: --merkle {path}: {e}")))?;
+            .map_err(|e| CliError::input(format!("submit: --merkle {shown}: {e}")))?;
         let decoded = decode_leaves_list(&bytes).map_err(artifact_error)?;
         return Ok(leaves_input_from_artifact(decoded));
     }
@@ -370,6 +473,7 @@ fn leaves_input_from_artifact(decoded: DecodedLeavesList) -> (Vec<MerkleLeaf>, O
 }
 
 fn parse_leaves_file(text: &str, path: &str) -> Result<Vec<String>, CliError> {
+    let path = Foreign::from(path);
     let mut leaves = Vec::new();
     for (i, line) in text.lines().enumerate() {
         let t = line.trim();
@@ -378,8 +482,9 @@ fn parse_leaves_file(text: &str, path: &str) -> Result<Vec<String>, CliError> {
         }
         if t.len() != 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(CliError::input(format!(
-                "submit: --merkle {path}: line {} is not a 64-hex sha2-256 leaf: \"{t}\"",
-                i + 1
+                "submit: --merkle {path}: line {} is not a 64-hex sha2-256 leaf: \"{}\"",
+                i + 1,
+                Foreign::from(t)
             )));
         }
         leaves.push(t.to_lowercase());
@@ -392,205 +497,18 @@ fn parse_leaves_file(text: &str, path: &str) -> Result<Vec<String>, CliError> {
     Ok(leaves)
 }
 
-fn emit_outcome(outcome: &SubmitOutcome, json: bool) {
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string(outcome).expect("SubmitOutcome serialises")
-        );
-        return;
-    }
-    println!("ok: {}", outcome.id);
-    println!("  status:      {}", outcome.status);
-    println!(
-        "  tx_hash:     {}",
-        outcome.tx_hash.as_deref().unwrap_or("<pending>")
-    );
-    if let Some(items) = outcome.items_count {
-        println!("  items_count: {items}");
-    }
-    if let Some(root) = &outcome.root {
-        println!("  root:        {root}");
-        println!("  leaf_count:  {}", outcome.leaf_count.unwrap_or(0));
-        println!("  ar_uri:      {}", outcome.ar_uri.as_deref().unwrap_or(""));
-    }
-    println!(
-        "  balance:     {}",
-        format_usd_micros(&outcome.balance_after_usd_micros)
-    );
-    if outcome.replayed == Some(true) {
-        println!("  replayed:    true (already anchored; no new debit)");
-    }
-}
-
-/// The record-shaping inputs the local-build modes share.
-struct BuildInputs<'a> {
-    signer: Option<&'a dyn Signer>,
-    supersedes: Option<&'a [u8]>,
-    idempotency_key: Option<&'a str>,
-    max_usd_micros: Option<i128>,
-}
-
-/// Anchor content items (one `items[i]` per hashes set): build (and optionally
-/// sign) the exact record first, quote its precise canonical length, then
-/// publish those bytes. Each item may carry several co-hash entries.
-fn publish_items(
-    poe: &cardanowall::client::PoeNamespace<'_>,
-    items_hashes: Vec<Vec<(String, Vec<u8>)>>,
-    uris: Option<Vec<String>>,
-    inputs: &BuildInputs<'_>,
-    mode: Mode,
-) -> Result<SubmitOutcome, CliError> {
-    let items: Vec<ItemEntry> = items_hashes
-        .into_iter()
-        .map(|hashes| ItemEntry {
-            hashes,
-            uris: uris.clone(),
-            enc: None,
-        })
-        .collect();
-    let record = PoeRecord {
-        v: 1,
-        items: Some(items),
-        supersedes: inputs.supersedes.map(<[u8]>::to_vec),
-        ..PoeRecord::default()
-    };
-    let record_bytes = encode_record_with_signer(&record, inputs.signer, "submit")?;
-    let quote = poe
-        .quote(&QuoteInput {
-            record_bytes: record_bytes.len() as u64,
-            recipient_count: 0,
-            file_bytes_total: 0,
-        })
-        .map_err(|e| map_client_error("submit", e))?;
-    enforce_max_usd("submit", inputs.max_usd_micros, &quote)?;
-    publish_record_bytes(
-        poe,
-        record_bytes,
-        quote.quote_id,
-        inputs.idempotency_key,
-        mode,
-    )
-}
-
-/// POST finalised record bytes against a consumed quote and shape the outcome.
-fn publish_record_bytes(
-    poe: &cardanowall::client::PoeNamespace<'_>,
-    record_bytes: Vec<u8>,
-    quote_id: String,
-    idempotency_key: Option<&str>,
-    mode: Mode,
-) -> Result<SubmitOutcome, CliError> {
-    let record_hex = bytes_to_hex(&record_bytes);
-    let res = poe
-        .publish(&PublishInput {
-            record: record_bytes,
-            quote_id,
-            signatures: None,
-            idempotency_key: idempotency_key.map(str::to_string),
-        })
-        .map_err(|e| map_client_error("submit", e))?;
-    Ok(SubmitOutcome {
-        mode: mode.as_str(),
-        id: res.id,
-        tx_hash: res.tx_hash,
-        status: res.status.normalized().as_str().to_string(),
-        record_hex,
-        items_count: Some(res.items_count),
-        root: None,
-        leaf_count: None,
-        ar_uri: None,
-        replayed: Some(res.dedup_hit),
-        balance_after_usd_micros: res.balance_after_usd_micros,
-    })
-}
-
-/// The `--file --store` path: upload the plaintext content, then publish a
-/// record binding the digest AND the returned `ar://` URI (a public
-/// attachment). The URI exists only after the upload, so the quote is priced
-/// from the exact-width upper-bound estimate; the storage side is the exact
-/// content size. The quote is re-checked after the upload in case a large
-/// content transfer outlived its TTL.
-fn publish_stored_file(
-    poe: &cardanowall::client::PoeNamespace<'_>,
-    content: Vec<u8>,
-    hashes: Vec<(String, Vec<u8>)>,
-    mirror_uris: Vec<String>,
-    inputs: &BuildInputs<'_>,
-) -> Result<SubmitOutcome, CliError> {
-    // The record's URIs are the explicit mirrors (known exactly at quote time)
-    // plus the to-be-minted `ar://` placeholder for the upload — the estimate
-    // charges every mirror at its exact width and the upload URI at the
-    // fixed Arweave width, so the quote is an exact upper bound.
-    let mut shape_uris = mirror_uris.clone();
-    shape_uris.push(arweave_uri_placeholder());
-    let shape = RecordShape {
-        items: vec![ItemShape {
-            hash_algs: hashes.iter().map(|(alg, _)| alg.clone()).collect(),
-            uris: shape_uris,
-            enc: None,
-        }],
-        signed: inputs.signer.is_some(),
-        supersedes: inputs.supersedes.is_some(),
-        merkle: None,
-    };
-    let quote_input = QuoteInput {
-        record_bytes: shape.estimate_record_bytes(),
-        recipient_count: 0,
-        file_bytes_total: content.len() as u64,
-    };
-    let quote = poe
-        .quote(&quote_input)
-        .map_err(|e| map_client_error("submit", e))?;
-    enforce_max_usd("submit", inputs.max_usd_micros, &quote)?;
-    let upload_key = content_upload_idempotency_key(STORED_CONTENT_UPLOAD_ROLE, &content);
-    let upload = poe
-        .upload_resumable(&ResumableUploadInput {
-            target: STORAGE_TARGET_ARWEAVE.to_string(),
-            source: ResumableSource::Bytes(content),
-            content_type: Some("application/octet-stream".to_string()),
-            idempotency_key: Some(upload_key),
-            ..ResumableUploadInput::default()
-        })
-        .map_err(|e| map_upload_error("submit", e))?;
-    // The explicit mirrors precede the freshly uploaded `ar://` in the record.
-    let mut uris = mirror_uris;
-    uris.push(upload.uri.clone());
-    let record = PoeRecord {
-        v: 1,
-        items: Some(vec![ItemEntry {
-            hashes,
-            uris: Some(uris),
-            enc: None,
-        }]),
-        supersedes: inputs.supersedes.map(<[u8]>::to_vec),
-        ..PoeRecord::default()
-    };
-    let record_bytes = encode_record_with_signer(&record, inputs.signer, "submit")?;
-    let quote = refresh_quote_if_stale(poe, quote, &quote_input, inputs.max_usd_micros, "submit")?;
-    let mut outcome = publish_record_bytes(
-        poe,
-        record_bytes,
-        quote.quote_id,
-        inputs.idempotency_key,
-        Mode::File,
-    )?;
-    outcome.ar_uri = Some(upload.uri);
-    Ok(outcome)
-}
-
 /// Load `--record` bytes: a file path or `-` for stdin; hex TEXT is decoded,
 /// anything else is treated as raw CBOR (the `sign --in` convention).
 fn load_record_bytes(source: &str) -> Result<Vec<u8>, CliError> {
     let raw = if source == "-" {
-        let mut buf = Vec::new();
-        std::io::stdin()
-            .read_to_end(&mut buf)
-            .map_err(|e| CliError::network(format!("submit: cannot read --record stdin: {e}")))?;
-        buf
+        stdin::read_bytes(SMALL_INPUT_BYTES)?
     } else {
-        std::fs::read(source)
-            .map_err(|e| CliError::network(format!("submit: cannot read --record {source}: {e}")))?
+        read_bounded(Path::new(source), SMALL_INPUT_BYTES).map_err(|e| {
+            CliError::unreadable(
+                format_args!("submit: cannot read --record {}", Foreign::from(source)),
+                &e,
+            )
+        })?
     };
     let as_text = String::from_utf8_lossy(&raw);
     let trimmed = as_text.trim();
@@ -624,14 +542,12 @@ fn parse_hash_items(
 /// Returns [`CliError`] with the mapped exit code.
 pub fn run(args: SubmitArgs) -> Result<(), CliError> {
     let mode = choose_mode(&args)?;
-    if args.timeout == 0 {
-        return Err(CliError::input("submit: --timeout must be positive"));
-    }
     if args.store && mode != Mode::File {
         return Err(CliError::input(
             "submit: --store applies only to --file (it uploads that file's plaintext)",
         ));
     }
+    refuse_options_without_effect(&args, mode)?;
     // Content-discovery mirrors attach to content items only; --merkle carries
     // its leaves-list URI and --record is verbatim.
     if !args.uri.is_empty() && matches!(mode, Mode::Merkle | Mode::Record) {
@@ -652,101 +568,103 @@ pub fn run(args: SubmitArgs) -> Result<(), CliError> {
         }
         (_, Some(value)) => Some(parse_supersedes(value, "submit")?),
     };
-    let max_usd_micros = args
-        .max_usd
-        .as_deref()
-        .map(|text| {
-            parse_usd_to_micros(text)
-                .map_err(|e| CliError::input(format!("submit: --max-usd: {e}")))
-        })
-        .transpose()?;
-    let gateway = resolve_gateway(&args, &SystemSecretEnv)?;
+    let gateway = service_gateway::resolve(&args.gateway, "submit", &SystemSecretEnv)?;
     // A --record publishes byte-for-byte and never signs, so the seed is
     // resolved only for the modes that use it: a stale CARDANOWALL_SEED in the
     // environment must not fail an otherwise valid --record publish, and
-    // `--record -` must keep stdin to itself. Explicit seed flags alongside
-    // --record are refused rather than silently ignored — the user plainly
-    // expected a signature this mode cannot add.
+    // `--record -` must keep stdin to itself.
     let signer = if mode == Mode::Record {
-        if args.seed.is_some() || args.seed_file.is_some() || args.seed_stdin {
-            return Err(CliError::input(
-                "submit: --record publishes the pre-built bytes verbatim and never signs; \
-                 remove the seed flags (sign the record before assembling it, e.g. with \
-                 `sign record` or the prepare/assemble flow)",
-            ));
-        }
         None
     } else {
         resolve_signer(&args, &SystemSecretEnv)?
     };
     let signer_ref: Option<&dyn Signer> = signer.as_ref().map(|s| s as &dyn Signer);
-
-    let client = Label309Client::new(Label309ClientConfig {
-        api_key: gateway.api_key,
-        base_url: Some(gateway.base_url),
-    })
-    .map_err(|e| CliError::input(format!("submit: {e}")))?;
-    let poe = client.poe();
-
-    let build_inputs = BuildInputs {
-        signer: signer_ref,
-        supersedes: supersedes.as_deref(),
-        idempotency_key: args.idempotency_key.as_deref(),
-        max_usd_micros,
-    };
+    let supersedes = supersedes.as_deref();
     // The explicit content-discovery mirrors attached to every content item.
-    let mirror_uris = args.uri.clone();
-    let item_uris = if mirror_uris.is_empty() {
-        None
-    } else {
-        Some(mirror_uris.clone())
-    };
+    let item_uris = (!args.uri.is_empty()).then(|| args.uri.clone());
 
-    let mut outcome = match mode {
+    let mut report = SubmitReport { mode, merkle: None };
+    let plan = match mode {
         Mode::Hash => {
             let items_hashes = parse_hash_items(&args.hash, &hash_algs)?;
-            publish_items(&poe, items_hashes, item_uris, &build_inputs, mode)?
+            PlainRecord::Final(items_record(
+                items_hashes,
+                item_uris,
+                signer_ref,
+                supersedes,
+            )?)
         }
         Mode::File => {
             let path = args.file.as_ref().unwrap();
-            let content = std::fs::read(path).map_err(|e| {
-                CliError::network(format!("submit: cannot read --file {path}: {e}"))
+            let digests = dual_hash_file(Path::new(path)).map_err(|e| {
+                CliError::unreadable(
+                    format_args!("submit: cannot read --file {}", Foreign::from(path)),
+                    &e,
+                )
             })?;
-            let hashes = cohash_content(&content, &hash_algs);
+            let hashes: ItemHashes = hash_algs
+                .iter()
+                .map(|alg| (alg.as_str().to_string(), digests.digest(*alg).to_vec()))
+                .collect();
             if args.store {
-                publish_stored_file(&poe, content, hashes, mirror_uris, &build_inputs)?
+                // The record's URIs are the explicit mirrors, known now, and
+                // the address of the upload, known after it. The estimate
+                // takes every mirror at its exact width and the upload at the
+                // fixed Arweave width, so it is an exact upper bound.
+                let mut shape_uris = args.uri.clone();
+                shape_uris.push(arweave_uri_placeholder());
+                let shape = RecordShape {
+                    items: vec![ItemShape {
+                        hash_algs: hashes.iter().map(|(alg, _)| alg.clone()).collect(),
+                        uris: shape_uris,
+                        enc: None,
+                    }],
+                    signed: signer_ref.is_some(),
+                    supersedes: supersedes.is_some(),
+                    merkle: None,
+                };
+                let mirrors = args.uri.clone();
+                PlainRecord::Storing {
+                    record_bytes_at_most: shape.estimate_record_bytes(),
+                    content: Content::File {
+                        path: PathBuf::from(path),
+                        sha256: digests.sha2_256,
+                        bytes: digests.bytes,
+                    },
+                    chunk_bytes: args.chunk_bytes,
+                    build: Box::new(move |stored_uri| {
+                        // The explicit mirrors precede the stored copy.
+                        let mut uris = mirrors;
+                        uris.push(stored_uri.to_string());
+                        items_record(vec![hashes], Some(uris), signer_ref, supersedes)
+                    }),
+                }
             } else {
-                publish_items(&poe, vec![hashes], item_uris, &build_inputs, mode)?
+                PlainRecord::Final(items_record(
+                    vec![hashes],
+                    item_uris,
+                    signer_ref,
+                    supersedes,
+                )?)
             }
         }
         Mode::Record => {
             let record_bytes = load_record_bytes(args.record.as_deref().unwrap())?;
-            // Fail fast with the structural validator's own codes: a malformed
-            // record must never consume a quote.
-            if let ValidateResult::Fail { issues } =
-                validate_poe_record(&record_bytes, &ValidatorOptions::default())
-            {
-                let codes: Vec<&str> = issues.iter().map(|i| i.code.code()).collect();
-                return Err(CliError::input(format!(
-                    "submit: --record is not a valid Label 309 record: {}",
-                    codes.join(", ")
-                )));
+            // A record no verifier would accept must never consume a quote.
+            // The structural validator comes first: it refuses private key
+            // material and a signature entry of the wrong shape, with its
+            // own codes. The signatures themselves come after it.
+            match validate_poe_record(&record_bytes, &ValidatorOptions::default()) {
+                ValidateResult::Fail { issues } => {
+                    let codes: Vec<&str> = issues.iter().map(|i| i.code.code()).collect();
+                    return Err(CliError::input(format!(
+                        "submit: --record is not a valid Label 309 record: {}",
+                        codes.join(", ")
+                    )));
+                }
+                ValidateResult::Ok { record, .. } => check_record_signatures(&record)?,
             }
-            let quote = poe
-                .quote(&QuoteInput {
-                    record_bytes: record_bytes.len() as u64,
-                    recipient_count: 0,
-                    file_bytes_total: 0,
-                })
-                .map_err(|e| map_client_error("submit", e))?;
-            enforce_max_usd("submit", max_usd_micros, &quote)?;
-            publish_record_bytes(
-                &poe,
-                record_bytes,
-                quote.quote_id,
-                args.idempotency_key.as_deref(),
-                mode,
-            )?
+            PlainRecord::Final(record_bytes)
         }
         Mode::Merkle => {
             let path = args.merkle.as_ref().unwrap();
@@ -758,89 +676,174 @@ pub fn run(args: SubmitArgs) -> Result<(), CliError> {
                     "submit: --merkle currently supports only sha2-256 leaves".to_string(),
                 ));
             }
-            // The SDK helper owns the priced flow: it quotes from the
-            // exact-width estimate, enforces the cap, uploads the
-            // leaves-list, and refreshes a stale price lock before the
-            // publish.
-            let max_usd_micros_u64: Option<u64> = max_usd_micros
-                .map(|value| {
-                    u64::try_from(value).map_err(|_| {
-                        CliError::input("submit: --max-usd is out of range".to_string())
-                    })
-                })
-                .transpose()?;
-            let mut input = PublishMerkleInput::new(leaves);
-            input.leaf_alg = leaf_alg;
-            // The Merkle record can supersede an earlier one (SDK S.2); the
-            // hex string is re-derived from the validated supersedes bytes.
-            input.supersedes = supersedes.as_deref().map(bytes_to_hex);
-            input.signer = signer_ref;
-            input.max_usd_micros = max_usd_micros_u64;
-            input.idempotency_key = args.idempotency_key.clone();
-            input.chunk_bytes = args.chunk_bytes;
-            let res = poe
-                .publish_merkle(&input)
-                .map_err(|e| map_publish_error("submit", e))?;
-            SubmitOutcome {
-                mode: "merkle",
-                id: res.id,
-                tx_hash: res.tx_hash,
-                status: res.status.normalized().as_str().to_string(),
-                record_hex: bytes_to_hex(&res.record_bytes),
-                items_count: None,
-                root: Some(res.root),
-                leaf_count: Some(res.leaf_count),
-                ar_uri: Some(res.ar_uri),
-                replayed: None,
-                balance_after_usd_micros: res.balance_after_usd_micros,
+            let leaves = merkle_leaf_digests(&leaves)?;
+            let root = merkle_root(&leaves).map_err(|e| CliError::input(format!("submit: {e}")))?;
+            let leaf_count = leaves.len() as u64;
+            let leaves_list = encode_leaves_list(&leaves, &root, leaf_alg.as_deref())
+                .map_err(|e| CliError::input(format!("submit: {e}")))?;
+            report.merkle = Some((bytes_to_hex(&root), leaf_count));
+            let shape = RecordShape {
+                items: vec![],
+                signed: signer_ref.is_some(),
+                supersedes: supersedes.is_some(),
+                merkle: Some(MerkleShape {
+                    alg: MERKLE_ALG_ID.to_string(),
+                    uris: vec![arweave_uri_placeholder()],
+                }),
+            };
+            PlainRecord::Storing {
+                record_bytes_at_most: shape.estimate_record_bytes(),
+                content: Content::Bytes(leaves_list),
+                chunk_bytes: args.chunk_bytes,
+                build: Box::new(move |stored_uri| {
+                    let record = PoeRecord {
+                        v: 1,
+                        merkle: Some(vec![MerkleCommit {
+                            alg: MERKLE_ALG_ID.to_string(),
+                            root: root.to_vec(),
+                            leaf_count,
+                            uris: Some(vec![stored_uri.to_string()]),
+                        }]),
+                        supersedes: supersedes.map(<[u8]>::to_vec),
+                        ..PoeRecord::default()
+                    };
+                    encode_record_with_signer(&record, signer_ref, "submit")
+                }),
             }
         }
     };
 
-    if let Some(target) = args.wait {
-        match wait_for_poe_target(&client, &outcome.id, target, args.timeout, "submit")? {
-            WaitOutcome::Reached(snapshot) => {
-                if let Some(status) = snapshot.status {
-                    outcome.status = status.normalized().as_str().to_string();
+    let order = Order::open(
+        &gateway,
+        Terms {
+            command: "submit",
+            payment: &args.payment,
+            kept_max_usd_micros: None,
+            wait: args.wait,
+            timeout_seconds: args.timeout.unwrap_or(DEFAULT_WAIT_SECONDS),
+            json: args.json,
+        },
+        // The record file is the only file this command writes, and it
+        // never replaces one, so no file the command reads is in its way.
+        &[record_file_location()],
+        &[],
+    )?;
+    order.publish_plain(plan, &mut report)
+}
+
+/// Hold the signatures of a record the caller prepared against the signature
+/// step of the verifier: an entry no verifier accepts is refused, one in an
+/// algorithm this step does not check is sent on with a note.
+///
+/// A wallet signature names an address of one network, and the gateway
+/// decides which network the transaction is on, so every entry is held
+/// against both. An entry that holds on neither is refused, and so is a
+/// record whose entries hold on different networks only: a verifier holds
+/// all of them against the one network of the transaction, so no
+/// transaction would make that record valid.
+fn check_record_signatures(record: &PoeRecord) -> Result<(), CliError> {
+    let on = |network| verify_record_signatures(record, network);
+    let (mainnet, preprod) = (on(CardanoNetwork::Mainnet), on(CardanoNetwork::Preprod));
+    let entries = || mainnet.iter().zip(&preprod);
+    // The first entry that holds on the one network and not on the other.
+    let only_on = |mainnet_only: bool| {
+        entries()
+            .find(|(here, there)| {
+                if mainnet_only {
+                    here.reason.is_none() && there.reason.is_some()
+                } else {
+                    here.reason.is_some() && there.reason.is_none()
                 }
-                if snapshot.tx_hash.is_some() {
-                    outcome.tx_hash = snapshot.tx_hash;
-                }
-            }
-            WaitOutcome::TimedOut { last_snapshot } => {
-                if let Some(snapshot) = last_snapshot {
-                    if let Some(status) = snapshot.status {
-                        outcome.status = status.normalized().as_str().to_string();
-                    }
-                    if snapshot.tx_hash.is_some() {
-                        outcome.tx_hash = snapshot.tx_hash;
-                    }
-                }
-                let id = outcome.id.clone();
-                let status = outcome.status.clone();
-                emit_outcome(&outcome, args.json);
-                return Err(CliError::new(
-                    3,
-                    format!(
-                        "submit: timed out after {}s waiting for '{}'; the publish continues on \
-                         the gateway (record {id}, status {status})",
-                        args.timeout,
-                        target.as_str()
-                    ),
-                ));
+            })
+            .map(|(here, _)| here.index)
+    };
+
+    for (here, there) in entries() {
+        if let (Some(reason), Some(_)) = (here.reason, there.reason) {
+            if reason != SigFailureReason::SignatureUnsupported {
+                return Err(CliError::input(format!(
+                    "submit: --record: sigs[{}] is not a signature a verifier accepts: {}",
+                    here.index,
+                    reason.as_str()
+                )));
             }
         }
     }
+    if let (Some(on_mainnet), Some(on_preprod)) = (only_on(true), only_on(false)) {
+        return Err(CliError::input(format!(
+            "submit: --record: sigs[{on_mainnet}] is bound to an address of mainnet and \
+             sigs[{on_preprod}] to an address of preprod. A verifier holds every signature \
+             against the network of the transaction, so this record would be valid on neither."
+        )));
+    }
 
-    emit_outcome(&outcome, args.json);
+    for (here, there) in entries() {
+        let bound_to = |network: &str| {
+            errln!(
+                "note: submit: sigs[{}] is bound to an address of {network}; verifiers accept \
+                 it in a transaction of {network} only",
+                here.index
+            );
+        };
+        match (here.reason, there.reason) {
+            (None, None) => {}
+            (None, Some(_)) => bound_to("mainnet"),
+            (Some(_), None) => bound_to("preprod"),
+            (Some(_), Some(_)) => errln!(
+                "note: submit: sigs[{}] uses a signature algorithm this tool does not check; \
+                 the record is sent as it is",
+                here.index
+            ),
+        }
+    }
     Ok(())
+}
+
+/// Build, and sign, a record of content items: one `items[i]` per hashes set,
+/// each carrying the same content-discovery mirrors.
+fn items_record(
+    items_hashes: Vec<ItemHashes>,
+    uris: Option<Vec<String>>,
+    signer: Option<&dyn Signer>,
+    supersedes: Option<&[u8]>,
+) -> Result<Vec<u8>, CliError> {
+    let items: Vec<ItemEntry> = items_hashes
+        .into_iter()
+        .map(|hashes| ItemEntry {
+            hashes,
+            uris: uris.clone(),
+            enc: None,
+        })
+        .collect();
+    let record = PoeRecord {
+        v: 1,
+        items: Some(items),
+        supersedes: supersedes.map(<[u8]>::to_vec),
+        ..PoeRecord::default()
+    };
+    encode_record_with_signer(&record, signer, "submit")
+}
+
+/// The 32-byte digests of the leaves a `--merkle` file names.
+fn merkle_leaf_digests(leaves: &[MerkleLeaf]) -> Result<Vec<[u8; 32]>, CliError> {
+    leaves
+        .iter()
+        .map(|leaf| {
+            let bytes = match leaf {
+                MerkleLeaf::Bytes(bytes) => bytes.clone(),
+                MerkleLeaf::Hex(hex) => hex_to_bytes(hex)
+                    .map_err(|e| CliError::input(format!("submit: --merkle leaf {e}")))?,
+            };
+            <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+                CliError::input("submit: every --merkle leaf must be a 32-byte digest")
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::publish_common::resolve_required_gateway_with;
-    use crate::secret::resolve_service_gateway;
     use crate::secret::test_support::FakeSecretEnv;
     use cardanowall::hash::{blake2b256, sha256};
 
@@ -854,26 +857,15 @@ mod tests {
             record: None,
             hash_alg: vec![],
             supersedes: None,
-            max_usd: None,
-            api_key: None,
+            payment: PaymentArgs::default(),
             seed: None,
             seed_file: None,
             seed_stdin: false,
-            base_url: None,
-            gateway_profile: None,
+            gateway: GatewayOptions::default(),
             chunk_bytes: None,
-            idempotency_key: None,
             wait: None,
-            timeout: 600,
+            timeout: None,
             json: false,
-        }
-    }
-
-    fn gateway_args(args: &SubmitArgs) -> GatewayArgs<'_> {
-        GatewayArgs {
-            base_url: args.base_url.as_deref(),
-            api_key: args.api_key.as_deref(),
-            gateway_profile: args.gateway_profile.as_deref(),
         }
     }
 
@@ -889,58 +881,6 @@ mod tests {
         record_and_hash.record = Some("-".to_string());
         record_and_hash.hash = vec!["aa".repeat(32)];
         assert_eq!(choose_mode(&record_and_hash).unwrap_err().code, 4);
-    }
-
-    #[test]
-    fn requires_base_url() {
-        // No base URL from any source → input error before any network call.
-        let args = base_args();
-        let env = FakeSecretEnv::default();
-        let config = crate::config::CardanoWallConfig::default();
-        let profile = config.select_gateway(None, "submit").unwrap();
-        let err = resolve_service_gateway(
-            args.base_url.as_deref(),
-            args.api_key.as_deref(),
-            profile,
-            "submit",
-            &env,
-        )
-        .unwrap_err();
-        assert_eq!(err.code, 4);
-    }
-
-    #[test]
-    fn requires_api_key_even_with_base_url() {
-        // A base URL but no API key → input error (the gateway API is key-only).
-        let mut args = base_args();
-        args.base_url = Some("https://gw.example/api/v1".to_string());
-        let env = FakeSecretEnv::default();
-        let config = crate::config::CardanoWallConfig::default();
-        assert_eq!(
-            resolve_required_gateway_with(gateway_args(&args), &config, "submit", &env)
-                .unwrap_err()
-                .code,
-            4
-        );
-    }
-
-    #[test]
-    fn gateway_profile_supplies_base_url_and_key() {
-        // With no flags/env, the active profile fills both slots.
-        let mut config = crate::config::CardanoWallConfig::default();
-        config.gateways.insert(
-            "prod".to_string(),
-            crate::config::GatewayProfile {
-                base_url: "https://gw.example/api/v1".to_string(),
-                api_key: Some("k".to_string()),
-            },
-        );
-        config.default_gateway = Some("prod".to_string());
-        let env = FakeSecretEnv::default();
-        let gw = resolve_required_gateway_with(gateway_args(&base_args()), &config, "submit", &env)
-            .unwrap();
-        assert_eq!(gw.base_url, "https://gw.example/api/v1");
-        assert_eq!(gw.api_key.as_deref(), Some("k"));
     }
 
     #[test]
@@ -1134,37 +1074,13 @@ mod tests {
     fn submit_args_debug_redacts_seed_and_api_key() {
         let mut args = base_args();
         args.seed = Some("ab".repeat(32));
-        args.api_key = Some("super-secret-bearer".to_string());
-        args.base_url = Some("https://gw.example/api/v1".to_string());
+        args.gateway.api_key = Some("super-secret-bearer".to_string());
+        args.gateway.base_url = Some("https://gw.example/api/v1".to_string());
         let rendered = format!("{args:?}");
         assert!(!rendered.contains(&"ab".repeat(32)));
         assert!(!rendered.contains("super-secret-bearer"));
         assert!(rendered.contains("[redacted]"));
         // Non-secret fields stay visible for debugging.
-        assert!(rendered.contains("https://gw.example/api/v1"));
-    }
-
-    #[test]
-    fn gateway_profile_debug_redacts_api_key() {
-        let profile = crate::config::GatewayProfile {
-            base_url: "https://gw.example/api/v1".to_string(),
-            api_key: Some("super-secret-bearer".to_string()),
-        };
-        let rendered = format!("{profile:?}");
-        assert!(!rendered.contains("super-secret-bearer"));
-        assert!(rendered.contains("[redacted]"));
-        assert!(rendered.contains("https://gw.example/api/v1"));
-    }
-
-    #[test]
-    fn service_gateway_debug_redacts_api_key() {
-        let gw = crate::secret::ServiceGateway {
-            base_url: "https://gw.example/api/v1".to_string(),
-            api_key: Some("super-secret-bearer".to_string()),
-        };
-        let rendered = format!("{gw:?}");
-        assert!(!rendered.contains("super-secret-bearer"));
-        assert!(rendered.contains("[redacted]"));
         assert!(rendered.contains("https://gw.example/api/v1"));
     }
 }

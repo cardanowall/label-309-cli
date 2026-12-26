@@ -15,17 +15,17 @@
 //! - `show <name>`   — one profile (`--json` aware; key masked unless `--reveal`).
 //! - `remove <name>` — drop a profile (and clear `default_gateway` if it pointed
 //!   at it).
-//!
-//! Exit codes: `0` ok / `4` CLI input error (unknown profile, missing base URL,
-//! malformed config).
 
 use clap::{Args, Subcommand};
 
 use crate::config::{
     load_config_for_edit, system_config_path, write_config, GatewayProfile, SystemConfigEnv,
 };
+use crate::output::{stdout_json, Foreign};
 use crate::secret::{SecretEnv, SystemSecretEnv};
-use crate::util::CliError;
+use crate::service_gateway::checked_key;
+use crate::util::{CliError, Endpoint};
+use crate::{errln, outln};
 
 /// Arguments for `cardanowall gateway`.
 #[derive(Debug, Args)]
@@ -60,6 +60,25 @@ impl GatewayArgs {
             GatewayVerb::List(a) => a.json,
             GatewayVerb::Show(a) => a.json,
             GatewayVerb::Remove(a) => a.json,
+        }
+    }
+
+    /// The verb's full name and the options that read stdin on this command
+    /// line.
+    #[must_use]
+    pub fn stdin_readers(&self) -> (&'static str, Vec<String>) {
+        match &self.verb {
+            GatewayVerb::Add(a) => (
+                "gateway add",
+                a.api_key_stdin
+                    .then(|| "--api-key-stdin".to_string())
+                    .into_iter()
+                    .collect(),
+            ),
+            GatewayVerb::Use(_) => ("gateway use", Vec::new()),
+            GatewayVerb::List(_) => ("gateway list", Vec::new()),
+            GatewayVerb::Show(_) => ("gateway show", Vec::new()),
+            GatewayVerb::Remove(_) => ("gateway remove", Vec::new()),
         }
     }
 }
@@ -102,9 +121,10 @@ pub fn run_with_env(
 pub struct GatewayAddArgs {
     /// the profile name (e.g. `prod`).
     pub name: String,
-    /// the service-gateway base URL (required) — the full base including the API
-    /// version segment, e.g. `https://cardanowall.com/api/v1`.
-    #[arg(long = "base-url")]
+    /// the gateway address including its API version segment, e.g.
+    /// `https://gateway.example/api/v1`. Must be https; http only for localhost
+    /// and loopback IP addresses.
+    #[arg(long = "base-url", value_name = "URL")]
     pub base_url: String,
     /// read the opaque API key from stdin (otherwise prompt when a TTY).
     #[arg(long = "api-key-stdin")]
@@ -120,44 +140,34 @@ fn run_add(
     secret_env: &dyn SecretEnv,
 ) -> Result<(), CliError> {
     validate_name(&args.name)?;
-    let base_url = args.base_url.trim().to_string();
-    if base_url.is_empty() {
-        return Err(CliError::input("gateway add: --base-url must not be empty"));
-    }
+    // The address is checked before anything is saved, and saved in the
+    // checked spelling: a profile never holds an address no command would use.
+    let address = Endpoint::parse(&args.base_url)
+        .map_err(|e| CliError::input(format!("gateway add: --base-url {e}")))?;
 
     // The API key is moderately-secret: read it from stdin when asked, else from a
     // hidden prompt on a TTY, else leave it unset (a key-less public gateway).
-    let api_key = if args.api_key_stdin {
-        let raw = secret_env.read_stdin()?;
-        let trimmed = raw.trim().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
+    let entered = if args.api_key_stdin {
+        Some(("--api-key-stdin", secret_env.read_stdin()?))
     } else if secret_env.stdin_is_terminal() {
-        let entered = secret_env.prompt_hidden(&format!(
-            "Enter API key for gateway '{}' (blank = none): ",
-            args.name
-        ))?;
-        let trimmed = entered.trim().to_string();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        }
+        let prompt = format!("Enter API key for gateway '{}' (blank = none): ", args.name);
+        Some(("the prompt", secret_env.prompt_hidden(&prompt)?))
     } else {
         None
     };
+    // A blank key means none. Any other key is checked now, so that a saved
+    // profile never holds a key no request could carry.
+    let api_key = match entered {
+        Some((origin, raw)) if !raw.trim().is_empty() => {
+            Some(checked_key(&raw, origin, "gateway add")?)
+        }
+        _ => None,
+    };
 
     let mut config = load_config_for_edit(config_env)?;
-    config.gateways.insert(
-        args.name.clone(),
-        GatewayProfile {
-            base_url: base_url.clone(),
-            api_key,
-        },
-    );
+    config
+        .gateways
+        .insert(args.name.clone(), GatewayProfile::new(&address, api_key));
     // First profile added becomes the default so the user need not also `use` it.
     if config.default_gateway.is_none() {
         config.default_gateway = Some(args.name.clone());
@@ -173,15 +183,15 @@ fn run_add(
         let value = serde_json::json!({
             "status": "ok",
             "name": args.name,
-            "base_url": base_url,
+            "base_url": address.as_str(),
             "has_api_key": has_key,
             "is_default": config.default_gateway.as_deref() == Some(args.name.as_str()),
         });
-        println!("{value}");
+        stdout_json(&value, false)?;
     } else {
-        println!("ok: saved gateway profile '{}' -> {base_url}", args.name);
+        outln!("ok: saved gateway profile '{}' -> {address}", args.name)?;
         if config.default_gateway.as_deref() == Some(args.name.as_str()) {
-            println!("  (set as the default gateway)");
+            outln!("  (set as the default gateway)")?;
         }
     }
     Ok(())
@@ -212,12 +222,12 @@ fn run_use(
     config.default_gateway = Some(args.name.clone());
     write_config(config_env, &config)?;
     if args.json {
-        println!(
+        outln!(
             "{}",
             serde_json::json!({ "status": "ok", "default_gateway": args.name })
-        );
+        )?;
     } else {
-        println!("ok: default gateway is now '{}'", args.name);
+        outln!("ok: default gateway is now '{}'", args.name)?;
     }
     Ok(())
 }
@@ -248,21 +258,21 @@ fn run_list(
             .map(|(name, p)| {
                 serde_json::json!({
                     "name": name,
-                    "base_url": p.base_url,
+                    "base_url": p.stored_base_url(),
                     "api_key": mask_key(p.api_key.as_deref()),
                     "has_api_key": p.api_key.is_some(),
                     "is_default": default == Some(name.as_str()),
                 })
             })
             .collect();
-        println!("{}", serde_json::json!({ "gateways": profiles }));
+        stdout_json(&serde_json::json!({ "gateways": profiles }), false)?;
         return Ok(());
     }
 
     if config.gateways.is_empty() {
-        println!(
+        outln!(
             "no gateway profiles. Add one with 'cardanowall gateway add <name> --base-url <url>'."
-        );
+        )?;
         return Ok(());
     }
     for (name, p) in &config.gateways {
@@ -271,11 +281,12 @@ fn run_list(
         } else {
             "  "
         };
-        println!(
-            "{marker}{name}\t{}\t{}",
-            p.base_url,
+        outln!(
+            "{marker}{}\t{}\t{}",
+            Foreign::from(name),
+            Foreign::from(p.stored_base_url()),
             mask_key(p.api_key.as_deref())
-        );
+        )?;
     }
     Ok(())
 }
@@ -289,10 +300,12 @@ fn run_list(
 pub struct GatewayShowArgs {
     /// the profile name to show.
     pub name: String,
-    /// reveal the full API key instead of masking it.
+    /// reveal the full API key instead of masking it. With --json this adds
+    /// the `api_key` field (the key, or null when the profile has none).
     #[arg(long)]
     pub reveal: bool,
-    /// emit a machine-readable JSON object.
+    /// emit a machine-readable JSON object: name, base_url, is_default and
+    /// has_api_key. The key itself is included only with --reveal.
     #[arg(long)]
     pub json: bool,
 }
@@ -308,31 +321,35 @@ fn run_show(
     let is_default = config.default_gateway.as_deref() == Some(args.name.as_str());
     // --reveal prints the full API key to stdout (an explicit owner opt-in, key
     // already plaintext in the config file). Emit a one-line stderr caution when a
-    // key is actually revealed so capturing it in a CI log is a conscious act;
-    // stdout shape is unchanged, in both text and --json paths.
+    // key is actually revealed so capturing it in a CI log is a conscious act.
     if args.reveal && profile.api_key.is_some() {
-        eprintln!("warning: full API key printed to stdout");
+        errln!("warning: full API key printed to stdout");
     }
-    let key_display = if args.reveal {
-        profile.api_key.clone().unwrap_or_default()
-    } else {
-        mask_key(profile.api_key.as_deref())
-    };
 
     if args.json {
-        let value = serde_json::json!({
+        // `has_api_key` is always there. The key itself appears only on
+        // request, so a script that logs this object never logs a key (or a
+        // masked fragment of one) by accident.
+        let mut value = serde_json::json!({
             "name": args.name,
-            "base_url": profile.base_url,
-            "api_key": if args.reveal { serde_json::Value::from(profile.api_key.clone()) } else { serde_json::Value::from(key_display.clone()) },
+            "base_url": profile.stored_base_url(),
             "has_api_key": profile.api_key.is_some(),
             "is_default": is_default,
         });
-        println!("{value}");
+        if args.reveal {
+            value["api_key"] = serde_json::Value::from(profile.api_key.clone());
+        }
+        stdout_json(&value, false)?;
     } else {
-        println!("name:      {}", args.name);
-        println!("base_url:  {}", profile.base_url);
-        println!("api_key:   {key_display}");
-        println!("default:   {}", if is_default { "yes" } else { "no" });
+        let key_display = if args.reveal {
+            profile.api_key.clone().unwrap_or_default()
+        } else {
+            mask_key(profile.api_key.as_deref())
+        };
+        outln!("name:      {}", Foreign::from(&args.name))?;
+        outln!("base_url:  {}", Foreign::from(profile.stored_base_url()))?;
+        outln!("api_key:   {}", Foreign::new(key_display))?;
+        outln!("default:   {}", if is_default { "yes" } else { "no" })?;
     }
     Ok(())
 }
@@ -366,12 +383,12 @@ fn run_remove(
     }
     write_config(config_env, &config)?;
     if args.json {
-        println!(
+        outln!(
             "{}",
             serde_json::json!({ "status": "ok", "removed": args.name })
-        );
+        )?;
     } else {
-        println!("ok: removed gateway profile '{}'", args.name);
+        outln!("ok: removed gateway profile '{}'", args.name)?;
     }
     Ok(())
 }
@@ -398,14 +415,21 @@ fn validate_name(name: &str) -> Result<(), CliError> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return Err(CliError::input(format!(
-            "gateway: profile name must be non-empty and match [A-Za-z0-9._-]; got \"{name}\""
+            "gateway: profile name must be non-empty and match [A-Za-z0-9._-]; got \"{}\"",
+            Foreign::from(name)
         )));
     }
     Ok(())
 }
 
 fn unknown_profile(name: &str, config: &crate::config::CardanoWallConfig) -> CliError {
-    let known: Vec<&str> = config.gateways.keys().map(String::as_str).collect();
+    // A name in the file is whatever the file holds, not what `gateway add`
+    // would have accepted.
+    let known: Vec<String> = config
+        .gateways
+        .keys()
+        .map(|name| Foreign::from(name).to_string())
+        .collect();
     let hint = if known.is_empty() {
         "no gateway profiles are defined".to_string()
     } else {
@@ -415,7 +439,9 @@ fn unknown_profile(name: &str, config: &crate::config::CardanoWallConfig) -> Cli
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "config.toml".to_string());
     CliError::input(format!(
-        "gateway: no profile named \"{name}\" in {path} ({hint})"
+        "gateway: no profile named \"{}\" in {} ({hint})",
+        Foreign::from(name),
+        Foreign::from(&path)
     ))
 }
 

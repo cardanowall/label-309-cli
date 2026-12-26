@@ -2,13 +2,13 @@
 //!
 //! Reads round-trip EVERY known field (the data-gateway chains, thresholds, and
 //! deny-hosts as well as the profiles), so a `gateway add` never drops a hand-
-//! edited `cardano_gateway`. Writes are atomic (`.tmp` → rename) and the file is
-//! created / kept at `0600`; an existing wider mode is tightened, never widened.
+//! edited `cardano_gateway`. The file is written whole or not at all, readable
+//! by the owner only (`0600`), and its directory is created private (`0700`).
 
-use std::path::Path;
-
-use crate::config::read_config_file::{config_path, parse_config_str, ConfigEnv, SystemConfigEnv};
+use crate::config::read_config_file::{config_path, load_config_at, ConfigEnv, SystemConfigEnv};
 use crate::config::CardanoWallConfig;
+use crate::output::Foreign;
+use crate::util::files::{create_private_dir, write_file, Access};
 use crate::util::CliError;
 
 /// Load the full config for editing — an absent file (even when
@@ -19,57 +19,39 @@ use crate::util::CliError;
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] (exit `4`) when the file exists but cannot be read or
-/// fails to parse, or no config path can be resolved.
+/// Returns [`CliError`] when the file exists but cannot be read (exit `2`),
+/// is refused by the parser, or no config path can be resolved (exit `4`).
 pub fn load_config_for_edit(env: &dyn ConfigEnv) -> Result<CardanoWallConfig, CliError> {
-    let path = config_path(env)?;
-    match env.read_to_string(&path) {
-        Ok(raw) => parse_config_str(&raw, &path, env),
-        // A missing file is fine here — we are about to create it.
-        Err(None) => Ok(CardanoWallConfig::default()),
-        Err(Some(e)) => Err(CliError::input(format!(
-            "config: cannot read {}: {e}",
-            path.display()
-        ))),
-    }
+    // A missing file is fine here: the caller is about to create it.
+    Ok(load_config_at(&config_path(env)?, env)?.unwrap_or_default())
 }
 
 /// Serialise `config` to TOML and write it to the resolved config path at `0600`.
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] (exit `4`) on a serialise, directory-create, or write
-/// failure.
+/// Returns [`CliError`] exit `4` when the config cannot be serialised and exit
+/// `2` when the directory or the file cannot be written.
 pub fn write_config(env: &dyn ConfigEnv, config: &CardanoWallConfig) -> Result<(), CliError> {
     let path = config_path(env)?;
     let serialised = toml::to_string_pretty(config)
         .map_err(|e| CliError::input(format!("config: cannot serialise config.toml: {e}")))?;
 
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| {
-            CliError::input(format!(
+        create_private_dir(dir).map_err(|e| {
+            CliError::network(format!(
                 "config: cannot create config dir {}: {e}",
-                dir.display()
+                Foreign::path(dir)
             ))
         })?;
     }
 
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, serialised).map_err(|e| {
-        CliError::input(format!(
-            "config: cannot write config tmp at {}: {e}",
-            tmp.display()
+    write_file(&path, serialised.as_bytes(), Access::OwnerOnly).map_err(|e| {
+        CliError::network(format!(
+            "config: cannot write config at {}: {e}",
+            Foreign::path(&path)
         ))
-    })?;
-    set_owner_only(&tmp);
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        CliError::input(format!(
-            "config: cannot finalise config at {}: {e}",
-            path.display()
-        ))
-    })?;
-    set_owner_only(&path);
-    Ok(())
+    })
 }
 
 /// Convenience: the resolved config path with the production env.
@@ -80,12 +62,3 @@ pub fn write_config(env: &dyn ConfigEnv, config: &CardanoWallConfig) -> Result<(
 pub fn system_config_path() -> Result<std::path::PathBuf, CliError> {
     config_path(&SystemConfigEnv)
 }
-
-#[cfg(unix)]
-fn set_owner_only(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn set_owner_only(_path: &Path) {}

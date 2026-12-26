@@ -11,7 +11,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1 — builder. Compiles the release binary.
 #
-# rust:1-bookworm tracks the moving stable toolchain. The crate is rustls-only
+# rust:1-trixie tracks the moving stable toolchain. The crate is rustls-only
 # (no system OpenSSL), so the build needs no system libs beyond the base image.
 #
 # The `cardanowall` SDK can release in the same coordinated window as this
@@ -26,7 +26,7 @@
 # AND matching version — is used byte-for-byte: the gated branch never rewrites
 # a good lock.
 # ---------------------------------------------------------------------------
-FROM rust:1-bookworm AS builder
+FROM rust:1-trixie AS builder
 
 WORKDIR /build
 
@@ -56,7 +56,7 @@ RUN pin=$(grep -E '^cardanowall = "=' Cargo.toml | head -1 | sed -E 's/.*"=([^"]
 # commit-object leaves, and CI wrappers map the attest receipt onto job
 # outputs with jq.
 # ---------------------------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git jq \

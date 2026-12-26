@@ -5,10 +5,10 @@ of Existence** on Cardano: verify a record, anchor a new one, sign off-host,
 derive an identity from a seed, build/verify Merkle proofs, and read a sealed
 inbox.
 
-It is **gateway-agnostic**. Every networked command takes an explicit gateway
-base URL (the full base, version segment included — e.g.
-`https://cardanowall.com/api/v1`) and an opaque API key — the CLI is bound to no
-particular operator. The hosted `cardanowall.com` service is one such gateway;
+It is **gateway-agnostic**. Every networked command takes a gateway base URL
+(the full base, version segment included, e.g.
+`https://cardanowall.com/api/v1`) and, when the gateway asks for one, an
+opaque API key. The CLI is bound to no particular operator. The hosted `cardanowall.com` service is one such gateway;
 any server that implements the Label 309 gateway API works the same way. **`verify` needs no gateway operator
 at all** — it talks only to public Cardano explorers (Koios/Blockfrost) and
 public Arweave/IPFS gateways, so a proof can be checked with zero trust in the
@@ -61,7 +61,7 @@ Tagged releases also publish a multi-arch (amd64 + arm64) image to GHCR:
 docker run --rm ghcr.io/cardanowall/label-309-cli:latest \
   verify <tx-hash> --cardano-gateway https://api.koios.rest/api/v1
 
-# Persist gateway profiles and inbox cursors across runs:
+# Persist gateway profiles and inbox bookmarks across runs:
 docker run --rm -v ~/.cardanowall:/home/cardanowall/.cardanowall \
   ghcr.io/cardanowall/label-309-cli:latest gateway list
 ```
@@ -95,7 +95,7 @@ runtime dependencies.
 ## Quick start
 
 ```bash
-# Save your gateway once (endpoint + API key; see docs/GUIDE.md for keys):
+# Save your gateway once. The API key is asked for with a hidden prompt:
 cardanowall gateway add prod --base-url https://cardanowall.com/api/v1
 
 # Anchor a file's hash on Cardano (the bytes never leave your machine):
@@ -119,35 +119,58 @@ capability lives in **[docs/GUIDE.md](docs/GUIDE.md)** — start there. Run
 | `submit`      | Anchor hashes, files (optionally `--store` the bytes), Merkle roots, or pre-built records                         |
 | `attest`      | Anchor a whole release / dataset / commit range as ONE record (CI-oriented; receipts, certs)                      |
 | `seal`        | Encrypt one or more files to recipients or a shared passphrase and anchor the proof — hash public, content sealed |
-| `inbox`       | Discover, list, and decrypt sealed records addressed to your identity                                             |
+| `inbox`       | Find sealed records addressed to your identity, list them, verify and decrypt one                                 |
 | `identity`    | Generate a new identity (`--generate`) or inspect one: signing key + delivery addresses                           |
 | `sign`        | Off-host / air-gapped record signing (`prepare` → external signer → `assemble`)                                   |
 | `merkle`      | Offline Merkle tooling: build roots and leaves-lists, verify inclusion proofs                                     |
-| `certificate` | Build and offline-verify per-item inclusion certificates                                                          |
-| `gateway`     | Named gateway profiles (endpoint + API key), stored `0600`                                                        |
+| `certificate` | Build per-item inclusion certificates and confirm them against the blockchain                                     |
+| `gateway`     | Named gateway profiles (endpoint + API key), stored `0600` on Unix                                                |
 | `completion`  | Shell completion scripts (bash / zsh / fish / powershell)                                                         |
+
+## Paying for a publish
+
+`submit`, `attest` and `seal` ask the gateway for a price before they spend
+anything. `--quote` prints that price and stops. `--max-usd <x>` is the limit a
+run is held to: the quote is held against it before anything is stored, and
+what storage was charged so far plus what is still to be paid is held against
+it before each further upload and before the publish. Storage is charged when the bytes arrive, at
+the price of that moment, and no client can take that back: when it costs
+more than the forecast, the limit stops what comes next, not the charge. At a
+terminal the command asks before it spends; `--yes` skips the question, and a
+script is never asked.
+
+Once a record is published, its outcome is printed whatever happens next. If
+the publish request gets no answer, the exact record bytes stay in a
+`*.l309-record.cbor` file, and `cardanowall submit --record <file>` sends them
+again without a second charge. `seal` keeps a resume file from before its
+first upload until the end, and `cardanowall seal --resume <file>` goes on
+with a run that stopped: nothing is sealed again and no stored upload is paid
+for again. `--wait` needs a key with the `poe:read`
+permission besides `poe:create`. The whole order is in
+[docs/GUIDE.md §2.4](docs/GUIDE.md#24-price-confirmation-and-what-is-kept).
 
 ## Secrets & safety
 
 Secrets are never required on the command line. Seeds and keys arrive via
-`*-file` / `*-stdin` flags, environment variables, or a hidden TTY prompt —
-exactly one source at a time, with conflicts rejected loudly and error
-messages that never echo the value. The full precedence rules are in
+`*-file` / `*-stdin` flags, environment variables, or a hidden TTY prompt.
+Each secret has exactly one source at a time, conflicts are rejected, and
+error messages never repeat the value. At most one option of a command reads
+stdin. The full rules are in
 [docs/GUIDE.md §10.3](docs/GUIDE.md#103-secrets-sources-and-precedence).
+
+A gateway address must be `https://`. Plain `http://` is accepted only for
+`localhost` and loopback IP addresses. An API key saved in a gateway profile
+is sent only to the address of that profile, never to an address given with
+`--base-url` or `CARDANOWALL_BASE_URL`. See
+[docs/GUIDE.md §1](docs/GUIDE.md#1-getting-set-up).
 
 ## Exit codes
 
-| Code | Meaning                                                            |
-| ---- | ------------------------------------------------------------------ |
-| `0`  | valid / success                                                    |
-| `1`  | integrity-class failure (a cryptographic/structural check failed)  |
-| `2`  | network-class failure (a fetch/transport error)                    |
-| `3`  | pending (insufficient confirmations, or a `--wait` that timed out) |
-| `4`  | CLI input error (bad arguments, missing required input)            |
-
-`verify` maps the verifier's verdict straight through to `0/1/2/3`; on the
-anchoring commands `1` also covers gateway rejections and the `--max-usd`
-refusal. Details per command in [docs/GUIDE.md §10.1](docs/GUIDE.md#101-exit-codes).
+`0` done, `1` a negative answer, `2` could not be determined or done now,
+`3` not confirmed by the blockchain (not yet, or it was not asked), `4` wrong
+input or setup. The codes mean the same for every command. The full table is in
+[docs/GUIDE.md §10.1](docs/GUIDE.md#101-exit-codes) and at the end of
+`cardanowall --help`.
 
 ## Service independence
 

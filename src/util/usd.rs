@@ -3,27 +3,28 @@
 //!
 //! Money crosses the gateway wire as decimal strings of USD micro-cents
 //! (1 USD = 1,000,000 micros) so values survive without float precision loss;
-//! these helpers convert between that representation and the `$X.XX` /
+//! these helpers convert between that representation and the `$1.50` /
 //! `--max-usd 1.50` forms the terminal uses.
 
-/// Render USD micro-cents as `$X.XX` (rounded half-up to whole cents).
+/// Render USD micro-cents as dollars, exactly: at least two decimals and as
+/// many more as the amount has, up to the six a micro-cent needs (`$1.50`,
+/// `$0.004`). A price is never rounded, so the amount a person is asked about
+/// is the amount that is charged.
 #[must_use]
 pub fn format_usd_micros(micros_str: &str) -> String {
     let Ok(micros) = micros_str.parse::<i128>() else {
         return micros_str.to_string();
     };
-    let negative = micros < 0;
+    let sign = if micros < 0 { "-" } else { "" };
     let abs = micros.unsigned_abs();
-    let dollars = abs / 1_000_000;
-    let fractional = abs % 1_000_000;
-    let cents = (fractional + 5_000) / 10_000;
-    let (whole_cents, display_cents) = if cents == 100 {
-        (dollars + 1, 0)
+    let fraction = format!("{:06}", abs % 1_000_000);
+    let shown = fraction.trim_end_matches('0');
+    let decimals = if shown.len() < 2 {
+        &fraction[..2]
     } else {
-        (dollars, cents)
+        shown
     };
-    let sign = if negative { "-" } else { "" };
-    format!("{sign}${whole_cents}.{display_cents:02}")
+    format!("{sign}${}.{decimals}", abs / 1_000_000)
 }
 
 /// Parse a user-supplied decimal USD amount (`"10"`, `"1.50"`, `"0.000001"`)
@@ -82,10 +83,20 @@ mod tests {
     fn formats_usd_micros() {
         assert_eq!(format_usd_micros("1500000"), "$1.50");
         assert_eq!(format_usd_micros("0"), "$0.00");
-        assert_eq!(format_usd_micros("999995"), "$1.00");
+        assert_eq!(format_usd_micros("3000000"), "$3.00");
+        assert_eq!(format_usd_micros("100000"), "$0.10");
         assert_eq!(format_usd_micros("-2500000"), "-$2.50");
         // A non-numeric string passes through untouched rather than panicking.
         assert_eq!(format_usd_micros("n/a"), "n/a");
+    }
+
+    #[test]
+    fn an_amount_below_a_cent_is_shown_exactly() {
+        assert_eq!(format_usd_micros("4000"), "$0.004");
+        assert_eq!(format_usd_micros("1"), "$0.000001");
+        assert_eq!(format_usd_micros("999995"), "$0.999995");
+        assert_eq!(format_usd_micros("1234560"), "$1.23456");
+        assert_eq!(format_usd_micros("-10500"), "-$0.0105");
     }
 
     #[test]

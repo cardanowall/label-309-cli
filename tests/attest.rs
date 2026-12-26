@@ -1,64 +1,36 @@
-//! End-to-end tests for `attest` (and the `submit` wait/quote upgrades),
-//! driving the real binary against an in-process stub gateway.
+//! End-to-end tests for `attest`, driving the real binary against an
+//! in-process stub gateway.
 //!
 //! The stub records every request, so the assertions pin the wire contract:
 //! exact quote sizing for items records, upper-bound sizing for Merkle
-//! records, the idempotency header, dedup-replay normalization, the SSE wait
-//! loop (success and timeout), the pre-publish `--max-usd` refusal, and the
-//! determinism of the manifest / root across runs.
+//! records, dedup-replay normalization, the order in which money is spent
+//! (outputs, permission, quote, price limit, upload, publish), what is left
+//! after a publish that was or was not answered, the wait (reached, timed
+//! out, not followable), and the determinism of the manifest / root across
+//! runs.
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use cardanowall::hash::sha256;
 use cardanowall::merkle::{encode_leaves_list, merkle_root};
-use cardanowall::poe_standard::{validate_poe_record, PoeRecord, ValidateResult, ValidatorOptions};
 
 use common::stub_gateway::{
-    snapshot_json, stub_tx_hash, PublishBehavior, SseFrame, StubConfig, StubGateway, STUB_POE_ID,
+    cli, isolated_cli, snapshot_json, stub_ar_uri, stub_tx_hash, PublishBehavior, Refusal,
+    SseFrame, StubConfig, StubGateway, NO_SUCH_RECORD, STUB_POE_ID,
 };
+use common::{captured_record, error_object, read_json, record_files};
 
-/// Path to the freshly-built `cardanowall` binary under test.
-fn bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_cardanowall"))
-}
-
-/// A command pointed at the stub gateway with fully isolated config/home, so
-/// tests never read the developer's real `~/.cardanowall` or leak env.
-fn cli(stub: &StubGateway, workdir: &Path) -> Command {
-    let home = workdir.join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    let mut c = Command::new(bin());
-    c.current_dir(workdir)
-        .env("CARDANOWALL_CONFIG_PATH", workdir.join("config.toml"))
-        .env("HOME", &home)
-        .env("CARDANOWALL_BASE_URL", stub.base_url())
-        .env("CARDANOWALL_API_KEY", "stub-test-key")
-        .env_remove("CARDANOWALL_SEED")
-        .env_remove("NO_COLOR")
-        .env_remove("CLICOLOR_FORCE");
-    c
-}
-
-/// Decode the record the stub captured on `POST /poe/publish`.
-fn captured_record(stub: &StubGateway) -> (Vec<u8>, PoeRecord) {
-    let publishes = stub.requests_to("/poe/publish");
-    assert_eq!(publishes.len(), 1, "expected exactly one publish");
-    let record_hex = publishes[0].body_json()["record"]
-        .as_str()
-        .expect("publish body carries the record hex")
-        .to_string();
-    let bytes = hex::decode(&record_hex).unwrap();
-    match validate_poe_record(&bytes, &ValidatorOptions::default()) {
-        ValidateResult::Ok { record, .. } => (bytes, *record),
-        ValidateResult::Fail { issues } => panic!("published record is invalid: {issues:?}"),
-    }
-}
-
-fn read_json(path: &Path) -> serde_json::Value {
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+/// The paths a manifest lists, in its order.
+fn manifest_paths(manifest: &Path) -> Vec<String> {
+    read_json(manifest)["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap().to_string())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -207,6 +179,55 @@ fn attest_single_file_publishes_a_plain_items_record() {
 }
 
 #[test]
+fn attest_sends_nothing_when_the_receipt_cannot_be_written() {
+    // The receipt's directory cannot exist: a regular file sits where one of
+    // its parents would be. That is found before the first request, so no
+    // quote, no upload and no publish reach the gateway.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("only.txt"), b"single artifact").unwrap();
+    std::fs::write(dir.path().join("blocker"), b"a file, not a directory").unwrap();
+    let stub = StubGateway::start(StubConfig::default());
+    let out = cli(&stub, dir.path())
+        .args(["attest", "--paths", "only.txt", "--json"])
+        .args(["--receipt-out", "blocker/receipts/poe-receipt.json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(
+        stub.requests().is_empty(),
+        "no request may reach the gateway: {:?}",
+        stub.requests()
+            .iter()
+            .map(|r| r.path.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn attest_creates_a_missing_receipt_directory_and_leaves_no_temporary_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("only.txt"), b"single artifact").unwrap();
+    let stub = StubGateway::start(StubConfig::default());
+    let out = cli(&stub, dir.path())
+        .args(["attest", "--paths", "only.txt", "--json"])
+        .args(["--receipt-out", "out/receipts/poe-receipt.json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let receipts = dir.path().join("out/receipts");
+    assert_eq!(
+        read_json(&receipts.join("poe-receipt.json"))["format"],
+        "label-309-attest-receipt-v1"
+    );
+    let names: Vec<_> = std::fs::read_dir(&receipts)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("poe-receipt.json")]);
+}
+
+#[test]
 fn attest_two_files_publish_a_merkle_record() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.bin"), b"first").unwrap();
@@ -265,6 +286,32 @@ fn attest_anchor_manifest_appends_the_manifest_hash_as_the_final_leaf() {
         expected.to_vec(),
         "the manifest hash must be the final leaf"
     );
+}
+
+/// --supersedes lands in the record's supersedes field.
+#[test]
+fn attest_supersedes_lands_in_the_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = StubGateway::start(StubConfig::default());
+    let out = cli(&stub, dir.path())
+        .args([
+            "attest",
+            "--leaf",
+            &"bb".repeat(32),
+            "--leaf",
+            &"cc".repeat(32),
+            "--publish",
+            "root",
+            "--supersedes",
+            &"1f".repeat(32),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let (_, merkle_record) = captured_record(&stub);
+    assert_eq!(merkle_record.supersedes, Some(vec![0x1f; 32]));
+    assert!(merkle_record.merkle.is_some());
 }
 
 // ---------------------------------------------------------------------------
@@ -331,72 +378,49 @@ fn attest_quotes_merkle_records_as_an_upper_bound_with_exact_storage_bytes() {
     assert_eq!(stub.requests_to("/poe/uploads").len(), 1);
 }
 
-/// The full-tree leaves-list upload is billed and lands before the record that
-/// names its `ar://` URI is published. Keying that upload on the leaves-list
-/// content means a crash between the paid upload and the publish re-sends the
-/// SAME `Idempotency-Key` on retry, so the gateway dedups the storage charge
-/// instead of billing it twice. The key is `merkle1-` + the first 32 hex digits
-/// of `sha256(leaves_list)` — the same scheme `submit --merkle` uses.
+/// No request carries an `Idempotency-Key`. A key derived from the bytes makes
+/// the gateway repeat its first answer for a day, a passing refusal included,
+/// while the same bytes are stored, anchored and paid for once without any
+/// key.
 #[test]
-fn attest_full_tree_upload_sends_a_content_derived_idempotency_key() {
-    let leaves: Vec<[u8; 32]> = (0u8..3).map(|i| sha256(&[i])).collect();
-    let root = merkle_root(&leaves).unwrap();
-    let leaves_list = encode_leaves_list(&leaves, &root, None).unwrap();
-    let expected_key = format!("merkle1-{}", &hex::encode(sha256(&leaves_list))[..32]);
-
-    // A whole independent run: fresh isolated home + stub, the leaves-list
-    // uploaded once, returning the key that upload carried.
-    let upload_key = || -> String {
-        let dir = tempfile::tempdir().unwrap();
-        let stub = StubGateway::start(StubConfig::default());
-        let mut cmd = cli(&stub, dir.path());
-        cmd.args(["attest", "--json"]);
-        for leaf in &leaves {
-            cmd.args(["--leaf", &hex::encode(leaf)]);
-        }
-        let out = cmd.output().unwrap();
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "attest failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let uploads = stub.requests_to("/poe/uploads");
-        assert_eq!(
-            uploads.len(),
-            1,
-            "full-tree mode uploads the leaves-list once"
-        );
-        uploads[0]
-            .header("idempotency-key")
-            .expect("the leaves-list upload carries an idempotency key")
-            .to_string()
-    };
-
-    // The key matches the content-derived scheme, and a second, independent run
-    // (a retry) derives the identical key from the same batch.
-    assert_eq!(upload_key(), expected_key);
-    assert_eq!(upload_key(), expected_key);
+fn uploads_and_publishes_send_no_idempotency_key() {
+    let home = tempfile::tempdir().unwrap();
+    let stub = StubGateway::start(StubConfig::default());
+    let out = cli(&stub, home.path())
+        .args(["attest", "--leaf", &"ab".repeat(32)])
+        .args(["--leaf", &"cd".repeat(32), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let uploads = stub.requests_to("/poe/uploads");
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].header("idempotency-key"), None);
+    assert_eq!(
+        stub.requests_to("/poe/publish")[0].header("idempotency-key"),
+        None
+    );
 }
 
 // ---------------------------------------------------------------------------
-// 5. Idempotency: auto = no header (content dedup); explicit = strict contract
+// 5. Running again: the gateway recognises the same record bytes
 // ---------------------------------------------------------------------------
 
-/// The default `auto` mode must NOT send an Idempotency-Key: the gateway's
-/// key contract hashes the whole request body, and every run consumes a fresh
-/// quote_id, so any fixed key would 409 on re-run. Safe re-runs ride the
-/// gateway's byte-identical record dedup instead; the replayed summary shows
-/// no price (nothing was debited).
+/// A second run over the same input publishes the same bytes. The gateway
+/// answers with the record it has, and the summary says so and shows no
+/// price, because nothing was charged.
 #[test]
-fn attest_auto_mode_sends_no_key_and_content_dedup_replay_reports_normalized() {
+fn attest_of_a_record_the_gateway_has_reports_replayed_and_no_price() {
     let leaf = "ef".repeat(32);
     let submitted_frames = vec![SseFrame {
         event: "state",
         data: snapshot_json("submitted", true),
     }];
 
-    // Run 1: fresh publish — no Idempotency-Key header on the wire.
     let dir1 = tempfile::tempdir().unwrap();
     let stub1 = StubGateway::start(StubConfig {
         sse_frames: submitted_frames.clone(),
@@ -407,18 +431,14 @@ fn attest_auto_mode_sends_no_key_and_content_dedup_replay_reports_normalized() {
         .output()
         .unwrap();
     assert_eq!(out1.status.code(), Some(0));
-    assert!(
-        stub1.requests_to("/poe/publish")[0]
-            .header("idempotency-key")
-            .is_none(),
-        "auto mode must not send an Idempotency-Key header"
-    );
     let outcome1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
     assert_eq!(outcome1["replayed"], false);
-    assert_eq!(outcome1["price_usd_micros"], "1500000");
+    // Nothing was stored, so the publish cost the network and service parts
+    // of its quote, not the 1.50 the quote names in all.
+    assert_eq!(outcome1["price_usd_micros"], "1300000");
 
-    // Run 2: identical input against a gateway whose CONTENT dedup fires —
-    // 200 echoing the stored row with the RAW engine `submitted` status.
+    // The same input against a gateway that has the record: 200 echoing the
+    // stored row with the RAW engine `submitted` status.
     let dir2 = tempfile::tempdir().unwrap();
     let stub2 = StubGateway::start(StubConfig {
         publish: PublishBehavior::DedupRawSubmitted,
@@ -429,10 +449,12 @@ fn attest_auto_mode_sends_no_key_and_content_dedup_replay_reports_normalized() {
         .args(["attest", "--leaf", &leaf, "--wait", "submitted", "--json"])
         .output()
         .unwrap();
-    assert_eq!(out2.status.code(), Some(0), "a dedup replay is a success");
-    assert!(stub2.requests_to("/poe/publish")[0]
-        .header("idempotency-key")
-        .is_none());
+    assert_eq!(out2.status.code(), Some(0), "a replay is a success");
+    assert_eq!(
+        stub1.requests_to("/poe/publish")[0].body_json()["record"],
+        stub2.requests_to("/poe/publish")[0].body_json()["record"],
+        "the same input gives the same record bytes"
+    );
 
     let outcome: serde_json::Value =
         serde_json::from_slice(&out2.stdout).expect("stdout is the JSON outcome");
@@ -440,94 +462,9 @@ fn attest_auto_mode_sends_no_key_and_content_dedup_replay_reports_normalized() {
     // The raw engine `submitted` never leaks: it reports as `confirming`.
     assert_eq!(outcome["status"], "confirming");
     assert_eq!(outcome["id"], STUB_POE_ID);
-    // Nothing was debited, so the misleading fresh-quote price is omitted.
+    // Nothing was charged, so the price of the unused quote is not shown.
     assert!(outcome.get("price_usd_micros").is_none());
-}
-
-/// An explicit key with a byte-identical request body replays cleanly (the
-/// stub mirrors the real gateway: it stores the body hash per key and echoes
-/// the original response on an exact match).
-#[test]
-fn attest_explicit_key_with_identical_body_replays_cleanly() {
-    let dir = tempfile::tempdir().unwrap();
-    // A constant quote id makes the two publish bodies byte-identical — the
-    // only shape under which the strict key contract permits a replay.
-    let stub = StubGateway::start(StubConfig {
-        sequential_quote_ids: false,
-        ..StubConfig::default()
-    });
-    let run = || {
-        cli(&stub, dir.path())
-            .args([
-                "attest",
-                "--leaf",
-                &"12".repeat(32),
-                "--idempotency-key",
-                "release-v1.2.3",
-                "--json",
-            ])
-            .output()
-            .unwrap()
-    };
-    let out1 = run();
-    assert_eq!(
-        out1.status.code(),
-        Some(0),
-        "first run failed: {}",
-        String::from_utf8_lossy(&out1.stderr)
-    );
-    let out2 = run();
-    assert_eq!(
-        out2.status.code(),
-        Some(0),
-        "identical-body replay failed: {}",
-        String::from_utf8_lossy(&out2.stderr)
-    );
-    // Both publishes carried the explicit key; the replay reported the same
-    // record.
-    let publishes = stub.requests_to("/poe/publish");
-    assert_eq!(publishes.len(), 2);
-    for publish in &publishes {
-        assert_eq!(publish.header("idempotency-key"), Some("release-v1.2.3"));
-    }
-    let o1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
-    let o2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
-    assert_eq!(o1["id"], o2["id"]);
-}
-
-/// An explicit key with a DIFFERENT body (the fresh quote_id of a re-run) is
-/// the strict contract's 409 — surfaced as a clear typed gateway error. This
-/// is exactly the trap the default auto mode avoids by sending no key.
-#[test]
-fn attest_explicit_key_with_different_body_surfaces_the_409_conflict() {
-    let dir = tempfile::tempdir().unwrap();
-    // Sequential quote ids (the realistic default): run 2's body differs.
-    let stub = StubGateway::start(StubConfig::default());
-    let run = || {
-        cli(&stub, dir.path())
-            .args([
-                "attest",
-                "--leaf",
-                &"34".repeat(32),
-                "--idempotency-key",
-                "release-v9.9.9",
-            ])
-            .output()
-            .unwrap()
-    };
-    let out1 = run();
-    assert_eq!(out1.status.code(), Some(0));
-    let out2 = run();
-    assert_eq!(
-        out2.status.code(),
-        Some(1),
-        "same key + different body is a gateway rejection"
-    );
-    let stderr = String::from_utf8_lossy(&out2.stderr);
-    assert!(
-        stderr.contains("409") && stderr.contains("idempotency-key-conflict"),
-        "the 409 surfaces as a typed error: {stderr}"
-    );
+    assert!(outcome.get("idempotency_key").is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -589,7 +526,7 @@ fn attest_wait_timeout_exits_3_with_complete_outputs() {
             "--leaf",
             &"bb".repeat(32),
             "--timeout",
-            "2",
+            "1",
             "--receipt-out",
             "r.json",
             "--json",
@@ -607,12 +544,113 @@ fn attest_wait_timeout_exits_3_with_complete_outputs() {
     let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(outcome["wait_reached"], false);
     assert_eq!(outcome["status"], "confirming");
+    // The time limit ended the wait, not a failure to follow the record.
+    assert!(outcome.get("wait_error").is_none());
+    assert_eq!(outcome["balance_after_usd_micros"], "8500000");
     let receipt = read_json(&dir.path().join("r.json"));
     assert_eq!(receipt["status"], "confirming");
     assert_eq!(receipt["wait"]["timed_out"], true);
-    let err: serde_json::Value =
-        serde_json::from_slice(String::from_utf8_lossy(&out.stderr).trim().as_bytes()).unwrap();
-    assert_eq!(err["error"]["code"], 3);
+    // What the account holds is not a fact about the record.
+    assert!(receipt.get("balance_after_usd_micros").is_none());
+    assert_eq!(error_object(&out.stderr)["error"]["code"], 3);
+}
+
+/// The record fails for good while it is waited for: the outcome and the
+/// receipt say so, and the run ends as a failure, not as pending.
+#[test]
+fn attest_of_a_record_that_fails_during_the_wait_exits_1_with_its_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = StubGateway::start(StubConfig {
+        sse_frames: vec![SseFrame {
+            event: "state",
+            data: snapshot_json("failed", false),
+        }],
+        ..StubConfig::default()
+    });
+    let out = cli(&stub, dir.path())
+        .args(["attest", "--leaf", &"b0".repeat(32), "--json"])
+        .args(["--receipt-out", "r.json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(outcome["id"], STUB_POE_ID);
+    assert_eq!(outcome["status"], "failed");
+    assert_eq!(outcome["wait_reached"], false);
+    assert_eq!(read_json(&dir.path().join("r.json"))["status"], "failed");
+    assert_eq!(error_object(&out.stderr)["error"]["code"], 1);
+}
+
+/// The key may read the records (the check before the quote passed), yet the
+/// event stream refuses it afterwards. The record is published and paid for,
+/// so the outcome and the receipt are complete and the run ends as pending.
+#[test]
+fn attest_wait_that_cannot_be_followed_exits_3_with_the_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = StubGateway::start(StubConfig {
+        refusals: vec![Refusal {
+            path_suffix: STUB_POE_ID,
+            status: 403,
+            code: "forbidden",
+            detail: "stub: this key may not follow records",
+            retry_after: None,
+        }],
+        ..StubConfig::default()
+    });
+    let out = cli(&stub, dir.path())
+        .args(["attest", "--leaf", &"b1".repeat(32), "--json"])
+        .args(["--receipt-out", "r.json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stub.requests_to("/poe/publish").len(), 1);
+
+    let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(outcome["id"], STUB_POE_ID);
+    assert_eq!(outcome["status"], "submitting");
+    assert_eq!(outcome["wait_reached"], false);
+    assert!(
+        outcome["wait_error"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("403")),
+        "the outcome says why: {outcome}"
+    );
+    let receipt = read_json(&dir.path().join("r.json"));
+    assert_eq!(receipt["poe_id"], STUB_POE_ID);
+    assert_eq!(receipt["wait"]["reached"], false);
+    assert_eq!(receipt["wait"]["timed_out"], false);
+    assert_eq!(error_object(&out.stderr)["error"]["code"], 3);
+}
+
+/// A key that may create records and not read them would publish, pay, and
+/// then fail to follow the record. That is found out before the quote, from
+/// the event stream the wait reads: the public list of records answers such
+/// a key.
+#[test]
+fn a_key_that_cannot_follow_the_record_is_refused_before_the_quote() {
+    let dir = tempfile::tempdir().unwrap();
+    let stub = StubGateway::start(StubConfig {
+        key_may_read: false,
+        ..StubConfig::default()
+    });
+    let out = cli(&stub, dir.path())
+        .args(["attest", "--leaf", &"b2".repeat(32)])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    assert!(out.stdout.is_empty());
+    let paths: Vec<String> = stub.requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths, vec![format!("/api/v1/poe/events/{NO_SUCH_RECORD}")]);
 }
 
 // ---------------------------------------------------------------------------
@@ -646,6 +684,138 @@ fn attest_max_usd_refuses_before_upload_and_publish() {
     assert_eq!(stub.requests_to("/poe/quote").len(), 1);
     assert!(stub.requests_to("/poe/uploads").is_empty());
     assert!(stub.requests_to("/poe/publish").is_empty());
+    // A run that publishes nothing leaves no manifest behind either.
+    assert!(!dir.path().join("poe-manifest.json").exists());
+}
+
+/// The quote that replaces an expired one is held to the same rule: the user
+/// agreed to dollars, and the parts of the quote are numbers in any currency.
+#[test]
+fn a_replacement_quote_in_another_currency_is_not_consumed() {
+    for limit in [&["--max-usd", "5"][..], &["--yes"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = StubGateway::start(StubConfig {
+            expired_quotes: 1,
+            quote_currencies: vec!["USD", "EUR"],
+            ..StubConfig::default()
+        });
+        let out = cli(&stub, dir.path())
+            .args(["attest", "--leaf", &"aa".repeat(32)])
+            .args(["--leaf", &"bb".repeat(32), "--json"])
+            .args(limit)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{limit:?}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(stub.requests_to("/poe/quote").len(), 2);
+        assert!(stub.requests_to("/poe/publish").is_empty(), "{limit:?}");
+        let message = error_object(&out.stderr)["error"]["message"].to_string();
+        assert!(message.contains(&stub_ar_uri()), "{message}");
+    }
+}
+
+/// `--quote` asks for the price and does nothing else: no read of the
+/// records, no upload, no publish, no file.
+#[test]
+fn quote_prints_the_price_and_spends_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.bin"), b"first").unwrap();
+    std::fs::write(dir.path().join("b.bin"), b"second").unwrap();
+    let stub = StubGateway::start(StubConfig::default());
+    let out = cli(&stub, dir.path())
+        .args(["attest", "--paths", "*.bin", "--quote", "--json"])
+        .args(["--receipt-out", "r.json", "--certificates-dir", "certs"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let printed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(printed["quote"]["amount_usd_micros"], "1500000");
+    assert_eq!(printed["quote"]["currency"], "USD");
+    let quotes = stub.requests_to("/poe/quote");
+    assert_eq!(
+        printed["record_bytes"],
+        quotes[0].body_json()["record_bytes"]
+    );
+
+    let paths: Vec<String> = stub.requests().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(paths, vec!["/api/v1/poe/quote"]);
+    for name in ["poe-manifest.json", "r.json", "certs"] {
+        assert!(!dir.path().join(name).exists(), "{name} was written");
+    }
+    assert!(record_files(dir.path()).is_empty());
+}
+
+/// A pattern that selects no file is a mistake in the pattern, also when
+/// another pattern selects some: its author believes its files are under
+/// the root. `**` alone matches directories, and the message says what to
+/// write. Nothing is asked of the gateway.
+#[test]
+fn a_pattern_that_selects_no_file_ends_the_run_before_any_request() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("dist/sub")).unwrap();
+    std::fs::write(dir.path().join("dist/a.bin"), b"first").unwrap();
+    std::fs::write(dir.path().join("dist/sub/b.bin"), b"second").unwrap();
+    // What an earlier run left: a wildcard never selects it.
+    std::fs::write(dir.path().join("poe-manifest.json"), b"{}").unwrap();
+    let stub = StubGateway::start(StubConfig::default());
+    let attest = |patterns: &[&str]| {
+        let mut command = cli(&stub, dir.path());
+        command.args(["attest", "--quote"]);
+        for pattern in patterns {
+            command.args(["--paths", pattern]);
+        }
+        command.output().unwrap()
+    };
+
+    for (patterns, says) in [
+        (
+            &["dist/**/*", "*.txt"][..],
+            "--paths \"*.txt\" selects no file",
+        ),
+        (
+            &["dist/**/*", "dist/**"],
+            "--paths \"dist/**\" selects directories and no file; \"dist/**/*\" selects the \
+             files inside them",
+        ),
+        (
+            &["dist/**/*", "poe-*.json"],
+            "--paths \"poe-*.json\" selects only symbolic links and files that this program \
+             writes",
+        ),
+    ] {
+        let out = attest(patterns);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{patterns:?}: {stderr}");
+        assert!(stderr.contains(says), "{stderr}");
+        assert!(out.stdout.is_empty());
+    }
+    assert!(stub.requests().is_empty());
+
+    // The pattern is looked at before the seed is, and before the gateway is
+    // chosen.
+    let out = isolated_cli(dir.path())
+        .args(["attest", "--paths", "*.txt", "--seed-file", "no-such-seed"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(4), "{stderr}");
+    assert!(stderr.contains("selects no file"), "{stderr}");
+
+    // The pattern the message names selects both files.
+    let out = attest(&["dist/**/*"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stub.requests_to("/poe/quote").len(), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -734,14 +904,166 @@ fn attest_commits_hashes_raw_commit_objects_oldest_first() {
     }
 }
 
+/// Git runs programs of its own, so it must not be handed the tool's
+/// variables, however their names are spelled. The stand-in answers like git
+/// for one commit, so every git process the command starts is seen.
+#[cfg(unix)]
+#[test]
+fn attest_commits_runs_git_without_the_tools_variables() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(
+        bin.join("git"),
+        "#!/bin/sh\n\
+         env | sed 's/=.*//' | sed \"s/^/$1 /\" >> git-variables.txt\n\
+         case \"$1\" in\n\
+         rev-parse) echo false ;;\n\
+         rev-list) echo 1111111111111111111111111111111111111111 ;;\n\
+         cat-file) read sha; printf '%s commit 4\\nabcd\\n' \"$sha\" ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let stub = StubGateway::start(StubConfig::default());
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let out = cli(&stub, dir.path())
+        .env("PATH", path)
+        .env("CARDANOWALL_SEED", "11".repeat(32))
+        .env("cardanowall_api_key", "spelled in small letters")
+        .args(["attest", "--commits", "HEAD", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The one commit the stand-in named was hashed as its raw object.
+    let (_, record) = captured_record(&stub);
+    assert_eq!(
+        record.items.unwrap()[0].hashes[0].1,
+        sha256(b"abcd").to_vec()
+    );
+
+    let names = std::fs::read_to_string(dir.path().join("git-variables.txt")).unwrap();
+    for process in ["rev-parse", "rev-list", "cat-file"] {
+        let given: Vec<&str> = names
+            .lines()
+            .filter_map(|line| line.strip_prefix(process)?.strip_prefix(' '))
+            .collect();
+        assert!(given.contains(&"PATH"), "git {process} did not run");
+        // A commit is read as it is stored, whatever the checkout replaces.
+        assert!(given.contains(&"GIT_NO_REPLACE_OBJECTS"), "git {process}");
+        let leaked: Vec<&&str> = given
+            .iter()
+            .filter(|name| name.to_ascii_uppercase().starts_with("CARDANOWALL_"))
+            .collect();
+        assert!(leaked.is_empty(), "git {process} was given {leaked:?}");
+    }
+}
+
+/// A repository with three commits.
+#[cfg(unix)]
+fn repository_with_three_commits(dir: &Path) {
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    for i in 0..3 {
+        std::fs::write(dir.join("f.txt"), format!("rev {i}")).unwrap();
+        git(&["add", "f.txt"]);
+        git(&[
+            "commit",
+            "-q",
+            "--no-gpg-sign",
+            "-m",
+            &format!("commit {i}"),
+        ]);
+    }
+}
+
+/// A shallow clone holds only part of the history, so a range in it selects
+/// fewer commits than the repository has. Nothing is anchored from one.
+#[cfg(unix)]
+#[test]
+fn attest_commits_refuses_a_shallow_clone() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = dir.path().join("origin");
+    std::fs::create_dir(&origin).unwrap();
+    repository_with_three_commits(&origin);
+    let cloned = Command::new("git")
+        .args(["clone", "-q", "--depth", "1"])
+        .arg(format!("file://{}", origin.display()))
+        .arg(dir.path().join("shallow"))
+        .output()
+        .unwrap();
+    assert!(
+        cloned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cloned.stderr)
+    );
+
+    let stub = StubGateway::start(StubConfig::default());
+    let out = cli(&stub, &dir.path().join("shallow"))
+        .args(["attest", "--commits", "HEAD", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    assert!(out.stdout.is_empty());
+    assert!(stub.requests().is_empty());
+}
+
+/// What follows `--commits` is a revision. A value that looks like an option
+/// of git is not taken for one: `--all` would otherwise select every commit.
+#[cfg(unix)]
+#[test]
+fn attest_commits_takes_its_value_as_a_revision_never_as_an_option() {
+    let dir = tempfile::tempdir().unwrap();
+    repository_with_three_commits(dir.path());
+    let stub = StubGateway::start(StubConfig::default());
+    let out = cli(&stub, dir.path())
+        .args(["attest", "--commits=--all", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    assert!(stub.requests().is_empty());
+}
+
 // ---------------------------------------------------------------------------
-// 9. Certificates: written on a confirmed anchor, verifiable offline
+// 9. Certificates: written on a confirmed anchor, their arithmetic holds
 // ---------------------------------------------------------------------------
 
 #[test]
-fn attest_certificates_are_written_and_verify_offline() {
+fn attest_certificates_are_written_and_their_arithmetic_holds() {
     let dir = tempfile::tempdir().unwrap();
-    for (name, content) in [("a.bin", "one"), ("b.bin", "two"), ("c.bin", "three")] {
+    // The last file has the content of the first. The two are two leaves with
+    // one digest, and each certificate has to prove the place of its own.
+    let files = [
+        ("a.bin", "one"),
+        ("b.bin", "two"),
+        ("c.bin", "three"),
+        ("d.bin", "one"),
+    ];
+    for (name, content) in files {
         std::fs::write(dir.path().join(name), content).unwrap();
     }
     let stub = StubGateway::start(StubConfig::default());
@@ -765,26 +1087,32 @@ fn attest_certificates_are_written_and_verify_offline() {
         String::from_utf8_lossy(&out.stderr)
     );
     let receipt = read_json(&dir.path().join("r.json"));
-    assert_eq!(receipt["certificates_written"], 3);
+    assert_eq!(receipt["certificates_written"], files.len());
 
-    for (index, expected_label) in ["a.bin", "b.bin", "c.bin"].iter().enumerate() {
+    for (index, (expected_label, _)) in files.iter().enumerate() {
         let path = dir.path().join(format!("certs/{index}.certificate.json"));
         assert!(path.exists(), "missing {}", path.display());
         let cert = read_json(&path);
         assert_eq!(cert["items"][0]["label"].as_str().unwrap(), *expected_label);
+        assert_eq!(cert["items"][0]["index"], index);
         assert_eq!(cert["anchor"]["tx_hash"].as_str().unwrap(), stub_tx_hash());
 
-        // Every certificate re-verifies offline through the real verb.
+        // The arithmetic of every certificate holds. Without the blockchain
+        // that is all the real verb can say: exit 3, never 0.
         let verify = cli(&stub, dir.path())
-            .args(["certificate", "verify", path.to_str().unwrap(), "--json"])
+            .args(["certificate", "verify", path.to_str().unwrap()])
+            .args(["--offline", "--json"])
             .output()
             .unwrap();
         assert_eq!(
             verify.status.code(),
-            Some(0),
-            "certificate {index} failed to verify: {}",
+            Some(3),
+            "certificate {index}: {}",
             String::from_utf8_lossy(&verify.stderr)
         );
+        let outcome: serde_json::Value = serde_json::from_slice(&verify.stdout).unwrap();
+        assert_eq!(outcome["state"], "math_only");
+        assert_eq!(outcome["items"][0]["verified"], true);
     }
 }
 
@@ -836,239 +1164,6 @@ fn attest_with_seed_signs_the_record_and_leaks_no_secrets() {
         assert!(!surface.contains(&seed_hex), "the seed leaked");
         assert!(!surface.contains("stub-test-key"), "the API key leaked");
     }
-}
-
-// ---------------------------------------------------------------------------
-// 11. submit upgrades: exact quote, --idempotency-key, --wait
-// ---------------------------------------------------------------------------
-
-#[test]
-fn submit_hash_quotes_exactly_waits_and_sends_the_idempotency_key() {
-    let dir = tempfile::tempdir().unwrap();
-    let stub = StubGateway::start(StubConfig::default());
-    let out = cli(&stub, dir.path())
-        .args([
-            "submit",
-            "--hash",
-            &"aa".repeat(32),
-            "--idempotency-key",
-            "ci-run-42",
-            "--wait",
-            "confirmed",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "submit failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let quote_body = stub.requests_to("/poe/quote")[0].body_json();
-    let (record_bytes, _) = captured_record(&stub);
-    assert_eq!(
-        quote_body["record_bytes"].as_u64().unwrap(),
-        record_bytes.len() as u64,
-        "submit --hash is quoted at the exact canonical length"
-    );
-    assert_eq!(
-        stub.requests_to("/poe/publish")[0]
-            .header("idempotency-key")
-            .unwrap(),
-        "ci-run-42"
-    );
-    let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(outcome["status"], "confirmed", "--wait updates the summary");
-    assert_eq!(outcome["tx_hash"].as_str().unwrap(), stub_tx_hash());
-}
-
-#[test]
-fn submit_merkle_quote_covers_the_actual_record_and_storage_bytes() {
-    let dir = tempfile::tempdir().unwrap();
-    let leaves: Vec<[u8; 32]> = (0u8..2).map(|i| sha256(&[0x40 + i])).collect();
-    let leaves_file = dir.path().join("leaves.txt");
-    std::fs::write(
-        &leaves_file,
-        leaves
-            .iter()
-            .map(|l| format!("{}\n", hex::encode(l)))
-            .collect::<String>(),
-    )
-    .unwrap();
-
-    let stub = StubGateway::start(StubConfig::default());
-    let out = cli(&stub, dir.path())
-        .args([
-            "submit",
-            "--merkle",
-            leaves_file.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "submit --merkle failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let quote_body = stub.requests_to("/poe/quote")[0].body_json();
-    let (record_bytes, record) = captured_record(&stub);
-    let quoted = quote_body["record_bytes"].as_u64().unwrap();
-    assert!(
-        quoted >= record_bytes.len() as u64,
-        "quote ({quoted}) must cover the record ({}) — the old 320-byte constant undershot",
-        record_bytes.len()
-    );
-    // The record genuinely carries the ar:// URI that made it bigger.
-    let merkle = record.merkle.unwrap();
-    assert!(merkle[0].uris.as_ref().is_some_and(|u| !u.is_empty()));
-    // The storage side is the exact canonical leaves-list byte count.
-    let root = merkle_root(&leaves).unwrap();
-    let leaves_list = encode_leaves_list(&leaves, &root, None).unwrap();
-    assert_eq!(
-        quote_body["file_bytes_total"].as_u64().unwrap(),
-        leaves_list.len() as u64
-    );
-}
-
-/// `submit --file --store` uploads the plaintext content (billed) before it
-/// publishes the record that binds the returned `ar://` URI. That upload
-/// carries a deterministic `Idempotency-Key` — `content1-` + the first 32 hex
-/// digits of `sha256(content)` — so a crash between the paid upload and the
-/// publish re-sends the same key on retry and the gateway dedups the storage
-/// charge instead of billing it twice.
-#[test]
-fn submit_file_store_upload_sends_a_content_derived_idempotency_key() {
-    let outer = tempfile::tempdir().unwrap();
-    let content: &[u8] = b"the quick brown fox jumps over the lazy dog";
-    let content_file = outer.path().join("payload.bin");
-    std::fs::write(&content_file, content).unwrap();
-    let expected_key = format!("content1-{}", &hex::encode(sha256(content))[..32]);
-
-    // A whole independent run: fresh isolated home + stub, the content uploaded
-    // once, returning the key that upload carried.
-    let upload_key = || -> String {
-        let dir = tempfile::tempdir().unwrap();
-        let stub = StubGateway::start(StubConfig::default());
-        let out = cli(&stub, dir.path())
-            .args([
-                "submit",
-                "--file",
-                content_file.to_str().unwrap(),
-                "--store",
-                "--json",
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "submit --file --store failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let uploads = stub.requests_to("/poe/uploads");
-        assert_eq!(uploads.len(), 1, "--store uploads the content once");
-        uploads[0]
-            .header("idempotency-key")
-            .expect("the content upload carries an idempotency key")
-            .to_string()
-    };
-
-    // The key matches the content-derived scheme, and a second, independent run
-    // (a retry) derives the identical key from the same content.
-    assert_eq!(upload_key(), expected_key);
-    assert_eq!(upload_key(), expected_key);
-}
-
-/// `merkle build --leaf-alg` → `submit --merkle <artifact>`: the advisory
-/// `leaf_alg` recorded offline travels byte-for-byte into the uploaded
-/// leaves-list, the record anchors the same root, and the outcome archives
-/// the exact published record bytes.
-#[test]
-fn submit_merkle_artifact_carries_leaf_alg_into_the_uploaded_list_and_record() {
-    use cardanowall::merkle::decode_leaves_list;
-    use common::stub_gateway::multipart_file_bytes;
-
-    let dir = tempfile::tempdir().unwrap();
-    let leaves: Vec<[u8; 32]> = (0u8..3).map(|i| sha256(&[0x60 + i])).collect();
-    let digests_file = dir.path().join("digests.txt");
-    std::fs::write(
-        &digests_file,
-        leaves
-            .iter()
-            .map(|l| format!("{}\n", hex::encode(l)))
-            .collect::<String>(),
-    )
-    .unwrap();
-
-    // The offline build records the leaf_alg claim in the artifact.
-    let stub = StubGateway::start(StubConfig::default());
-    let build = cli(&stub, dir.path())
-        .args([
-            "merkle",
-            "build",
-            "--in",
-            digests_file.to_str().unwrap(),
-            "--leaf-alg",
-            "sha2-256",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        build.status.code(),
-        Some(0),
-        "merkle build failed: {}",
-        String::from_utf8_lossy(&build.stderr)
-    );
-    let built: serde_json::Value = serde_json::from_slice(&build.stdout).unwrap();
-    let artifact_hex = built["leaves_list_cbor_hex"].as_str().unwrap().to_string();
-    let artifact_file = dir.path().join("leaves-list.hex");
-    std::fs::write(&artifact_file, &artifact_hex).unwrap();
-
-    let out = cli(&stub, dir.path())
-        .args([
-            "submit",
-            "--merkle",
-            artifact_file.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "submit --merkle artifact failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // The uploaded leaves-list is byte-identical to the built artifact —
-    // leaf_alg included — and decodes back to the same claim.
-    let uploads = stub.requests_to("/poe/uploads");
-    assert_eq!(uploads.len(), 1);
-    let uploaded = multipart_file_bytes(&uploads[0]);
-    assert_eq!(uploaded, hex::decode(&artifact_hex).unwrap());
-    let decoded = decode_leaves_list(&uploaded).unwrap();
-    assert_eq!(decoded.leaf_alg.as_deref(), Some("sha2-256"));
-    assert_eq!(decoded.leaves.len(), 3);
-
-    // The record anchors the artifact's root, and the outcome archives the
-    // exact record bytes that were published.
-    let (record_bytes, record) = captured_record(&stub);
-    let root = merkle_root(&leaves).unwrap();
-    let merkle = record.merkle.expect("merkle[] present");
-    assert_eq!(merkle[0].root, root.to_vec());
-    assert_eq!(merkle[0].leaf_count, 3);
-    let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(
-        outcome["record_hex"].as_str().unwrap(),
-        hex::encode(&record_bytes)
-    );
-    assert_eq!(outcome["root"].as_str().unwrap(), hex::encode(root));
 }
 
 // ---------------------------------------------------------------------------
@@ -1188,313 +1283,444 @@ fn attest_requote_reenforces_max_usd_against_the_fresh_price() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--max-usd"), "stderr: {stderr}");
 
-    // The original quote passed, the upload ran, the fresh quote refused —
+    // The original quote passed, the upload ran, the fresh quote refused,
     // and nothing was published.
     assert_eq!(stub.requests_to("/poe/quote").len(), 2);
     assert_eq!(stub.requests_to("/poe/uploads").len(), 1);
     assert!(stub.requests_to("/poe/publish").is_empty());
+    // The leaves list is stored and paid for: the error says where.
+    assert!(stderr.contains(&stub_ar_uri()), "stderr: {stderr}");
 }
 
 // ---------------------------------------------------------------------------
-// submit items surface: --record, multi --hash, --supersedes, --store
+// What a selection leaves out
 // ---------------------------------------------------------------------------
 
-/// The air-gap loop closes: a record built and signed elsewhere (the
-/// `sign prepare` → external signer → `sign assemble` chain) publishes
-/// byte-for-byte — no re-encoding, no re-signing.
+/// A name proves nothing. A file that only looks like one of the program's
+/// own is anybody's file, and leaving it out would let whoever can name a
+/// file keep it out of the attestation.
 #[test]
-fn submit_record_publishes_prebuilt_bytes_verbatim() {
-    use cardanowall::client::{assemble_cose_sign1, prepare_sig_structure, Signer as _};
-    use cardanowall::poe_standard::{encode_poe_record, ItemEntry, PoeRecord};
+fn a_file_that_only_carries_the_name_of_an_own_file_is_hashed() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("sub")).unwrap();
+    let resume_name = format!("{}.l309-seal-resume.jsonl", "ab".repeat(8));
+    let record_name = "0123456789abcdef.l309-record.cbor";
+    let genuine_tag = "{\"format\":\"label-309-seal-resume\",\"version\":2}\n";
+    std::fs::write(tree.join("a.bin"), b"an ordinary file").unwrap();
+    std::fs::write(tree.join(record_name), b"not a record").unwrap();
+    // The format tag alone makes no resume file, and neither does the name.
+    std::fs::write(tree.join(&resume_name), genuine_tag).unwrap();
+    std::fs::write(tree.join("sub").join(&resume_name), genuine_tag).unwrap();
+    std::fs::write(tree.join("sub").join(record_name), b"not a record").unwrap();
 
-    // Build + sign the record exactly the way the air-gap flow would.
-    let record = PoeRecord {
-        v: 1,
-        items: Some(vec![ItemEntry {
-            hashes: vec![(
-                "sha2-256".to_string(),
-                sha256(b"air-gapped content").to_vec(),
-            )],
-            uris: None,
-            enc: None,
-        }]),
-        ..PoeRecord::default()
+    let stub = StubGateway::start(StubConfig::default());
+    let out = cli(&stub, &tree)
+        .args(["attest", "--paths", "**/*", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut expected = vec![
+        "a.bin".to_string(),
+        record_name.to_string(),
+        resume_name.clone(),
+        format!("sub/{record_name}"),
+        format!("sub/{resume_name}"),
+    ];
+    expected.sort();
+    assert_eq!(manifest_paths(&tree.join("poe-manifest.json")), expected);
+}
+
+/// What an earlier run of the program left behind is not part of the tree:
+/// the root is the one the tree had before, and a second run over the same
+/// wildcard publishes the same record.
+#[test]
+fn a_record_left_by_an_unanswered_publish_does_not_change_the_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("a.bin"), b"first").unwrap();
+    std::fs::write(tree.join("b.bin"), b"second").unwrap();
+    let attest = |stub: &StubGateway| {
+        cli(stub, &tree)
+            .args(["attest", "--paths", "**/*", "--publish", "root", "--json"])
+            .output()
+            .unwrap()
     };
-    let signer = cardanowall::seed_derive::signer_from_seed(&[0x42u8; 32]).unwrap();
-    let pubkey = signer.signer_pubkey();
-    let prepared = prepare_sig_structure(&record, &pubkey).unwrap();
-    let signature = signer.sign(&prepared.sig_structure_bytes).unwrap();
-    let assembled = assemble_cose_sign1(&record, &pubkey, &signature).unwrap();
-    let mut signed = record;
-    signed.sigs = Some(vec![assembled.sig_entry]);
-    let signed_bytes = encode_poe_record(&signed).unwrap();
-    let signed_hex = hex::encode(&signed_bytes);
 
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("record.hex"), &signed_hex).unwrap();
-    let stub = StubGateway::start(StubConfig::default());
-    let out = cli(&stub, dir.path())
-        .args(["submit", "--record", "record.hex", "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "submit --record failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // Byte-preserving: the gateway received EXACTLY the pre-built bytes.
-    let publish_body = stub.requests_to("/poe/publish")[0].body_json();
-    assert_eq!(publish_body["record"].as_str().unwrap(), signed_hex);
-    // And the quote priced the exact canonical length.
-    let quote_body = stub.requests_to("/poe/quote")[0].body_json();
-    assert_eq!(
-        quote_body["record_bytes"].as_u64().unwrap(),
-        signed_bytes.len() as u64
-    );
-}
-
-/// A malformed --record fails the local structural validator: exit 4 with the
-/// validator's own error codes, before any network call.
-#[test]
-fn submit_record_rejects_invalid_cbor_with_validator_codes() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("junk.bin"), [0x00u8, 0x01, 0x02, 0xff]).unwrap();
-    let stub = StubGateway::start(StubConfig::default());
-    let out = cli(&stub, dir.path())
-        .args(["submit", "--record", "junk.bin"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(4));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("not a valid Label 309 record"),
-        "stderr: {stderr}"
-    );
-    assert!(stub.requests().is_empty(), "no quote for an invalid record");
-}
-
-/// Repeatable --hash publishes one record with one items[i] per digest, in
-/// argument order, quoted at its exact canonical length.
-#[test]
-fn submit_multi_hash_publishes_one_item_per_digest() {
-    let first = sha256(b"artifact one");
-    let second = sha256(b"artifact two");
-    let dir = tempfile::tempdir().unwrap();
-    let stub = StubGateway::start(StubConfig::default());
-    let out = cli(&stub, dir.path())
-        .args([
-            "submit",
-            "--hash",
-            &hex::encode(first),
-            "--hash",
-            &hex::encode(second),
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "multi --hash failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let (record_bytes, record) = captured_record(&stub);
-    let items = record.items.expect("items present");
-    assert_eq!(items.len(), 2, "one item per digest");
-    assert_eq!(items[0].hashes[0].1, first.to_vec());
-    assert_eq!(items[1].hashes[0].1, second.to_vec());
-    let quote_body = stub.requests_to("/poe/quote")[0].body_json();
-    assert_eq!(
-        quote_body["record_bytes"].as_u64().unwrap(),
-        record_bytes.len() as u64
-    );
-}
-
-/// --supersedes lands in the record's supersedes field, on submit and attest.
-#[test]
-fn supersedes_lands_in_the_record_on_submit_and_attest() {
-    let old_tx = "1f".repeat(32);
-
-    let dir = tempfile::tempdir().unwrap();
-    let stub = StubGateway::start(StubConfig::default());
-    let out = cli(&stub, dir.path())
-        .args([
-            "submit",
-            "--hash",
-            &"aa".repeat(32),
-            "--supersedes",
-            &old_tx,
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(0));
-    let (_, record) = captured_record(&stub);
-    assert_eq!(record.supersedes, Some(vec![0x1f; 32]));
-
-    let dir2 = tempfile::tempdir().unwrap();
-    let stub2 = StubGateway::start(StubConfig::default());
-    let out2 = cli(&stub2, dir2.path())
-        .args([
-            "attest",
-            "--leaf",
-            &"bb".repeat(32),
-            "--leaf",
-            &"cc".repeat(32),
-            "--publish",
-            "root",
-            "--supersedes",
-            &old_tx,
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(out2.status.code(), Some(0));
-    let (_, merkle_record) = captured_record(&stub2);
-    assert_eq!(merkle_record.supersedes, Some(vec![0x1f; 32]));
-    assert!(merkle_record.merkle.is_some());
-}
-
-/// --store uploads the PLAINTEXT (a public attachment, the opposite of seal)
-/// and binds the returned ar:// URI into the record.
-#[test]
-fn submit_store_uploads_content_and_binds_the_uri() {
-    let content = b"public whitepaper content, stored alongside its hash";
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("paper.bin"), content).unwrap();
-    let stub = StubGateway::start(StubConfig::default());
-    let out = cli(&stub, dir.path())
-        .args(["submit", "--file", "paper.bin", "--store", "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "submit --store failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // The content itself went to storage (public attachment semantics).
-    let uploads = stub.requests_to("/poe/uploads");
-    assert_eq!(uploads.len(), 1);
-    assert!(uploads[0].body.windows(content.len()).any(|w| w == content));
-
-    // The record binds hash + URI; the quote covered the record and priced
-    // the exact content size on the storage side.
-    let (record_bytes, record) = captured_record(&stub);
-    let items = record.items.expect("items present");
-    assert_eq!(items[0].hashes[0].1, sha256(content).to_vec());
-    assert_eq!(
-        items[0].uris.as_deref(),
-        Some(&[common::stub_gateway::stub_ar_uri()][..])
-    );
-    let quote_body = stub.requests_to("/poe/quote")[0].body_json();
-    assert!(quote_body["record_bytes"].as_u64().unwrap() >= record_bytes.len() as u64);
-    assert_eq!(
-        quote_body["file_bytes_total"].as_u64().unwrap(),
-        content.len() as u64
-    );
-
-    // The summary surfaces the storage URI.
-    let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(
-        outcome["ar_uri"].as_str().unwrap(),
-        common::stub_gateway::stub_ar_uri()
-    );
-}
-
-/// A stale or broken CARDANOWALL_SEED in the environment must not fail a
-/// --record publish: that mode never signs, so the seed is never resolved.
-#[test]
-fn submit_record_ignores_a_garbage_seed_in_the_environment() {
-    use cardanowall::poe_standard::{encode_poe_record, ItemEntry, PoeRecord};
-    let record = PoeRecord {
-        v: 1,
-        items: Some(vec![ItemEntry {
-            hashes: vec![(
-                "sha2-256".to_string(),
-                sha256(b"env-seed-agnostic").to_vec(),
-            )],
-            uris: None,
-            enc: None,
-        }]),
-        ..PoeRecord::default()
-    };
-    let record_hex = hex::encode(encode_poe_record(&record).unwrap());
-
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("record.hex"), &record_hex).unwrap();
-    let stub = StubGateway::start(StubConfig::default());
-    let out = cli(&stub, dir.path())
-        .args(["submit", "--record", "record.hex", "--json"])
-        .env("CARDANOWALL_SEED", "not-a-valid-seed-at-all")
-        .output()
-        .unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "a garbage env seed must not break --record: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        stub.requests_to("/poe/publish")[0].body_json()["record"]
-            .as_str()
-            .unwrap(),
-        record_hex
-    );
-}
-
-/// Explicit seed flags alongside --record are refused with a clear message —
-/// the mode cannot sign, and `--seed-stdin` would fight `--record -` for
-/// stdin.
-#[test]
-fn submit_record_refuses_explicit_seed_flags() {
-    let dir = tempfile::tempdir().unwrap();
-    let stub = StubGateway::start(StubConfig::default());
-    let out = cli(&stub, dir.path())
-        .args(["submit", "--record", "-", "--seed-stdin"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(4));
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("never signs"),
-        "the refusal explains itself: {stderr}"
-    );
-    assert!(
-        stub.requests().is_empty(),
-        "refused before any network call"
-    );
-}
-
-/// A submit dedup replay (the gateway's 200 for byte-identical record bytes)
-/// surfaces as `replayed: true` — the caller can tell nothing new was
-/// anchored and nothing was debited.
-#[test]
-fn submit_dedup_replay_reports_replayed_with_no_new_debit() {
-    let dir = tempfile::tempdir().unwrap();
-    let stub = StubGateway::start(StubConfig {
-        publish: PublishBehavior::DedupRawSubmitted,
+    let unanswered = StubGateway::start(StubConfig {
+        publish: PublishBehavior::Unanswered,
         ..StubConfig::default()
     });
-    let out = cli(&stub, dir.path())
-        .args(["submit", "--hash", &"9d".repeat(32), "--json"])
+    assert_eq!(attest(&unanswered).status.code(), Some(2));
+    let left = record_files(&tree);
+    assert_eq!(left.len(), 1, "the unanswered record stays");
+    assert!(tree.join("poe-manifest.json").exists());
+    let kept_name = left[0].file_name().unwrap().to_str().unwrap().to_string();
+    let kept_bytes = std::fs::read(&left[0]).unwrap();
+
+    let answering = StubGateway::start(StubConfig::default());
+    let second = attest(&answering);
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(
+        answering.requests_to("/poe/publish")[0].body_json()["record"],
+        unanswered.requests_to("/poe/publish")[0].body_json()["record"],
+        "neither the kept record nor the manifest of the first run was hashed"
+    );
+    assert_eq!(
+        manifest_paths(&tree.join("poe-manifest.json")),
+        ["a.bin", "b.bin"]
+    );
+
+    // Named one by one, such a file is not dropped without a word.
+    let dir2 = tempfile::tempdir().unwrap();
+    std::fs::write(dir2.path().join("a.bin"), b"first").unwrap();
+    std::fs::write(dir2.path().join(&kept_name), kept_bytes).unwrap();
+    for own in [kept_name.as_str(), "poe-manifest.json"] {
+        std::fs::write(dir2.path().join("poe-manifest.json"), b"{}").unwrap();
+        let stub = StubGateway::start(StubConfig::default());
+        let out = cli(&stub, dir2.path())
+            .args(["attest", "--paths", "a.bin", "--paths", own])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{own}");
+        assert!(stub.requests().is_empty(), "{own}");
+    }
+}
+
+/// The resume file of a sealed publish holds a sealed copy of the content
+/// and is gone once the publish is finished, so it is left out as well,
+/// whether the content is sealed to recipients or to a passphrase. Under a
+/// name that is not the one of its own content it is anybody's file, and so
+/// is a file under that name that cannot be continued.
+#[test]
+fn a_resume_file_is_left_out_only_under_the_name_of_its_own_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("a.bin"), b"first").unwrap();
+    std::fs::write(tree.join("b.bin"), b"second").unwrap();
+    let refusing = StubGateway::start(StubConfig {
+        publish: PublishBehavior::Reject,
+        ..StubConfig::default()
+    });
+    let to_self = cli(&refusing, &tree)
+        .args(["seal", "--file", "a.bin", "--to-self"])
+        .env("CARDANOWALL_SEED", "5e".repeat(32))
+        .output()
+        .unwrap();
+    assert_eq!(to_self.status.code(), Some(1));
+    let to_passphrase = cli(&refusing, &tree)
+        .args(["seal", "--file", "b.bin"])
+        .env("CARDANOWALL_PASSPHRASE", "correct horse battery staple")
+        .output()
+        .unwrap();
+    assert_eq!(to_passphrase.status.code(), Some(1));
+    let resume_files: Vec<std::path::PathBuf> = std::fs::read_dir(&tree)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_str().unwrap().ends_with(".l309-seal-resume.jsonl"))
+        .collect();
+    assert_eq!(
+        resume_files.len(),
+        2,
+        "each failed seal left its resume file"
+    );
+    let renamed = format!("{}.l309-seal-resume.jsonl", "ab".repeat(8));
+    std::fs::copy(&resume_files[0], tree.join(&renamed)).unwrap();
+
+    let attested = || {
+        let stub = StubGateway::start(StubConfig::default());
+        let out = cli(&stub, &tree)
+            .args(["attest", "--paths", "**/*", "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        manifest_paths(&tree.join("poe-manifest.json"))
+    };
+    let mut expected = vec!["a.bin".to_string(), "b.bin".to_string(), renamed];
+    expected.sort();
+    assert_eq!(attested(), expected, "both resume files are left out");
+
+    // The right name, on a file that starts like a resume file and cannot
+    // be continued.
+    let text = std::fs::read_to_string(&resume_files[1]).unwrap();
+    let first_line = text.split_inclusive('\n').next().unwrap();
+    std::fs::write(
+        &resume_files[1],
+        format!("{first_line}not the sealed content\n"),
+    )
+    .unwrap();
+    let own_name = resume_files[1].file_name().unwrap().to_str().unwrap();
+    expected.push(own_name.to_string());
+    expected.sort();
+    assert_eq!(attested(), expected);
+}
+
+/// The certificates may go into the directory that is attested. Only the
+/// certificates themselves are left out of the next run; everything else in
+/// that directory is the user's and is hashed.
+#[test]
+fn only_certificates_are_left_out_of_the_certificates_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let dist = dir.path().join("dist");
+    std::fs::create_dir_all(dist.join("sub")).unwrap();
+    for name in [
+        "a.js",
+        "007.certificate.json",
+        "notes.certificate.json",
+        "sub/0.certificate.json",
+    ] {
+        std::fs::write(dist.join(name), name).unwrap();
+    }
+    let attest = || {
+        let stub = StubGateway::start(StubConfig::default());
+        let out = cli(&stub, dir.path())
+            .args(["attest", "--paths", "dist/**/*", "--json"])
+            .args(["--certificates-dir", "dist"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            manifest_paths(&dir.path().join("poe-manifest.json")),
+            stub.requests_to("/poe/publish")[0].body_json()["record"].clone(),
+        )
+    };
+
+    let (selected, record) = attest();
+    assert_eq!(
+        selected,
+        [
+            "dist/007.certificate.json",
+            "dist/a.js",
+            "dist/notes.certificate.json",
+            "dist/sub/0.certificate.json",
+        ]
+    );
+    assert!(dist.join("3.certificate.json").exists());
+    assert_eq!(attest(), (selected, record), "a second run says the same");
+}
+
+/// A file of the user under the name of a certificate would be hashed, and
+/// then overwritten by the certificate of the record that covers it.
+#[test]
+fn a_file_the_certificates_would_overwrite_ends_the_run_before_any_request() {
+    for selection in ["dist/*", "dist/0.certificate.json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let dist = dir.path().join("dist");
+        std::fs::create_dir(&dist).unwrap();
+        std::fs::write(dist.join("a.js"), b"code").unwrap();
+        let tag_only = br#"{"format":"label-309-inclusion-certificate-v1"}"#;
+        std::fs::write(dist.join("0.certificate.json"), tag_only).unwrap();
+        let stub = StubGateway::start(StubConfig::default());
+        let out = cli(&stub, dir.path())
+            .args(["attest", "--paths", selection, "--certificates-dir", "dist"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{selection}");
+        assert!(stub.requests().is_empty(), "{selection}");
+        assert_eq!(
+            std::fs::read(dist.join("0.certificate.json")).unwrap(),
+            tag_only
+        );
+    }
+}
+
+/// Every file a run writes is a file of its own. Two options that name one
+/// file, in whatever spelling, end the run before the first request, and so
+/// does a file with a name the run gives to one of its certificates.
+#[test]
+fn outputs_that_would_land_on_each_other_end_the_run_before_any_request() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"first").unwrap();
+    std::fs::write(dir.path().join("b.txt"), b"second").unwrap();
+    let stub = StubGateway::start(StubConfig::default());
+    for outputs in [
+        ["--receipt-out", "out.json", "--manifest-out", "out.json"],
+        [
+            "--receipt-out",
+            "out.json",
+            "--manifest-out",
+            "sub/../OUT.json",
+        ],
+        [
+            "--manifest-out",
+            "certs/1.certificate.json",
+            "--certificates-dir",
+            "certs",
+        ],
+        ["--receipt-out", "out", "--certificates-dir", "Out/certs"],
+        ["--manifest-out", "out", "--receipt-out", "out/receipt.json"],
+    ] {
+        let out = cli(&stub, dir.path())
+            .args(["attest", "--paths", "a.txt", "b.txt", "--json"])
+            .args(outputs)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(4), "{outputs:?}");
+        assert!(out.stdout.is_empty(), "{outputs:?}");
+        let message = error_object(&out.stderr)["error"]["message"].to_string();
+        assert!(message.contains(outputs[0]), "{message}");
+        assert!(stub.requests().is_empty(), "{outputs:?}");
+    }
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    // The home directory is the one the test gives the command.
+    let mut expected = vec!["a.txt", "b.txt", "home"];
+    expected.retain(|name| left.iter().any(|found| found == name));
+    assert_eq!(left.len(), expected.len(), "nothing is created: {left:?}");
+}
+
+/// No output takes the place of a file the run reads: a selected file under
+/// another of its names, the seed, the API key, the configuration.
+#[cfg(unix)]
+#[test]
+fn an_output_never_replaces_a_file_the_run_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, content) in [
+        ("a.txt", "first"),
+        ("b.txt", "second"),
+        ("seed.hex", &"5e".repeat(32)),
+        ("key.txt", "stub-test-key"),
+        ("config.toml", ""),
+    ] {
+        std::fs::write(dir.path().join(name), content).unwrap();
+    }
+    std::fs::hard_link(dir.path().join("a.txt"), dir.path().join("second-name")).unwrap();
+    let stub = StubGateway::start(StubConfig::default());
+    for (output, input) in [
+        ("second-name", "--paths a.txt"),
+        ("./Seed.hex", "--seed-file"),
+        ("key.txt", "--api-key-file"),
+        ("config.toml", "the configuration file"),
+    ] {
+        let read = |name: &str| std::fs::read(dir.path().join(name)).ok();
+        let before = read(output);
+        let out = cli(&stub, dir.path())
+            .args(["attest", "--paths", "a.txt", "b.txt"])
+            .args(["--seed-file", "seed.hex", "--api-key-file", "key.txt"])
+            .args(["--receipt-out", output])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{output}: {stderr}");
+        assert!(stderr.contains(input), "{output}: {stderr}");
+        assert_eq!(read(output), before);
+    }
+    assert!(stub.requests().is_empty());
+}
+
+/// When the outcome cannot be printed, the record file stays and the command
+/// that sends it again is named. That command does not do everything this
+/// one does, and the message says what is left.
+#[cfg(unix)]
+#[test]
+fn the_hint_after_an_outcome_that_cannot_be_printed_names_what_it_leaves_out() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), b"first").unwrap();
+    std::fs::write(dir.path().join("b.txt"), b"second").unwrap();
+    let stub = StubGateway::start(StubConfig::default());
+    let attest = |more: &[&str]| {
+        let mut child = cli(&stub, dir.path())
+            .args(["attest", "--paths", "a.txt", "b.txt", "--json"])
+            .args(more)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The reader goes away while the command is still running.
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(stderr.contains("cardanowall submit --record "), "{stderr}");
+        stderr
+    };
+
+    let with_files = attest(&["--receipt-out", "r.json", "--certificates-dir", "certs"]);
+    assert!(
+        with_files.contains("writes no receipt and no certificates"),
+        "{with_files}"
+    );
+    assert!(
+        with_files.contains("cardanowall certificate build"),
+        "{with_files}"
+    );
+    let without = attest(&["--publish", "root"]);
+    assert!(!without.contains("that command writes no"), "{without}");
+}
+
+/// A link would make the root depend on what lies outside the selection.
+/// Naming one is refused; a wildcard leaves the links it meets out.
+#[cfg(unix)]
+#[test]
+fn symbolic_links_are_neither_followed_nor_hashed() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("real")).unwrap();
+    std::fs::write(dir.path().join("outside.bin"), b"outside the tree").unwrap();
+    std::fs::write(tree.join("a.bin"), b"first").unwrap();
+    std::fs::write(tree.join("real/b.bin"), b"second").unwrap();
+    std::os::unix::fs::symlink("../outside.bin", tree.join("link.bin")).unwrap();
+    std::os::unix::fs::symlink("real", tree.join("linked")).unwrap();
+
+    for named in ["link.bin", "linked/b.bin", "linked/*"] {
+        let stub = StubGateway::start(StubConfig::default());
+        let out = cli(&stub, &tree)
+            .args(["attest", "--paths", "a.bin", "--paths", named])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(4), "{named}");
+        assert!(stub.requests().is_empty(), "{named}");
+
+        // The same path written in full is the same selection.
+        let in_full = tree.canonicalize().unwrap().join(named);
+        let out = cli(&stub, &tree)
+            .args(["attest", "--paths", "a.bin", "--paths"])
+            .arg(&in_full)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(4), "{named}, written in full");
+        assert!(stub.requests().is_empty(), "{named}, written in full");
+    }
+
+    let stub = StubGateway::start(StubConfig::default());
+    let out = cli(&stub, &tree)
+        .args(["attest", "--paths", "**/*", "--json"])
         .output()
         .unwrap();
     assert_eq!(
         out.status.code(),
         Some(0),
-        "a dedup replay is a success: {}",
+        "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let outcome: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(outcome["replayed"], true);
-    // The raw engine `submitted` status never leaks.
-    assert_eq!(outcome["status"], "confirming");
-    assert_eq!(outcome["balance_after_usd_micros"], "8500000");
+    assert_eq!(
+        manifest_paths(&tree.join("poe-manifest.json")),
+        ["a.bin", "real/b.bin"]
+    );
 }
 
 // ---------------------------------------------------------------------------
